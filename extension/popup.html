@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Download Booster</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      padding: 14px 16px;
+      width: 320px;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      color: #0f172a;
+      background: #f8fafc;
+    }
+    h1 {
+      margin: 0 0 12px 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: #0f172a;
+    }
+    .field {
+      margin-bottom: 10px;
+    }
+    label.block {
+      display: block;
+      margin-bottom: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #334155;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      margin-bottom: 12px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .toggle-row input {
+      margin: 0;
+      accent-color: #1d6fd8;
+    }
+    .toggle-row span {
+      font-weight: 500;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+    }
+    .row .field {
+      flex: 1;
+    }
+    input[type="text"],
+    input[type="number"],
+    input[type="password"] {
+      width: 100%;
+      padding: 6px 8px;
+      font-size: 12px;
+      color: #0f172a;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      outline: none;
+    }
+    input[type="text"]:focus,
+    input[type="number"]:focus,
+    input[type="password"]:focus {
+      border-color: #1d6fd8;
+      box-shadow: 0 0 0 2px rgba(29, 111, 216, 0.15);
+    }
+    .token-row {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .token-row input {
+      flex: 1;
+      min-width: 0;
+    }
+    #testBtn {
+      width: 100%;
+      padding: 8px 12px;
+      margin-top: 4px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #ffffff;
+      background: #1d6fd8;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    #testBtn:hover {
+      background: #175eb8;
+    }
+    #testBtn:disabled {
+      opacity: 0.65;
+      cursor: default;
+    }
+    .secondary-btn {
+      width: auto;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #334155;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .secondary-btn:hover {
+      background: #f1f5f9;
+      border-color: #94a3b8;
+    }
+    #status {
+      margin-top: 10px;
+      min-height: 18px;
+      font-size: 12px;
+      color: #475569;
+    }
+    #status.ok {
+      color: #15803d;
+      font-weight: 500;
+    }
+    #status.err {
+      color: #b91c1c;
+      font-weight: 500;
+    }
+  </style>
+</head>
+<body>
+  <h1>Download Booster</h1>
+
+  <label class="toggle-row" for="enabled">
+    <input id="enabled" type="checkbox">
+    <span>Intercept browser downloads</span>
+  </label>
+
+  <div class="row">
+    <div class="field">
+      <label class="block" for="port">Port</label>
+      <input id="port" type="number" min="1" max="65535" value="45678">
+    </div>
+    <div class="field">
+      <label class="block" for="minSizeMB">Min Size (MB)</label>
+      <input id="minSizeMB" type="number" min="0" step="0.5" value="1">
+    </div>
+  </div>
+
+  <div class="field">
+    <label class="block" for="token">Auth Token</label>
+    <div class="token-row">
+      <input id="token" type="password" placeholder="Paste token from Settings" autocomplete="off">
+      <button id="toggleTokenBtn" type="button" class="secondary-btn">Show</button>
+    </div>
+  </div>
+
+  <button id="testBtn" type="button">Test Connection</button>
+  <div id="status" role="status" aria-live="polite"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
