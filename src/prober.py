@@ -7,15 +7,9 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
+from .categorizer import parse_content_disposition_filename, sanitize_filename
+
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(?:\d+-\d+|\*)/(\d+|\*)$", re.IGNORECASE)
-_FILENAME_STAR_RE = re.compile(
-    r'(?:^|;)\s*filename\*\s*=\s*(?:"([^"]*)"|([^;\s]+))',
-    re.IGNORECASE,
-)
-_FILENAME_RE = re.compile(
-    r'(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))',
-    re.IGNORECASE,
-)
 _HEAD_FALLBACK_STATUSES = {403, 405, 501}
 
 
@@ -27,48 +21,22 @@ class ProbeResult:
     accepts_ranges: bool
     etag: str | None = None
     last_modified: str | None = None
+    content_disposition_filename: str | None = None
 
 
 def _sanitize_filename(raw: str) -> str | None:
-    cleaned = raw.strip().strip('"').strip("'")
-    if not cleaned:
-        return None
-    name = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    if not name or name in {".", ".."}:
-        return None
-    return name
+    return sanitize_filename(raw)
 
 
 def _extract_filename(headers: httpx.Headers, final_url: str) -> str:
-    disposition = headers.get("content-disposition")
-    if disposition:
-        star_match = _FILENAME_STAR_RE.search(disposition)
-        if star_match:
-            raw_star = (star_match.group(1) or star_match.group(2) or "").strip()
-            parts = raw_star.split("'", 2)
-            if len(parts) == 3:
-                charset, _lang, encoded_value = parts
-                decoded = unquote(encoded_value, encoding=charset or "utf-8", errors="replace")
-            else:
-                decoded = unquote(raw_star)
-            sanitized = _sanitize_filename(decoded)
-            if sanitized:
-                return sanitized
-
-        plain_match = _FILENAME_RE.search(disposition)
-        if plain_match:
-            if plain_match.group(1) is not None:
-                raw_name = re.sub(r'\\(.)', r'\1', plain_match.group(1))
-            else:
-                raw_name = plain_match.group(2) or ""
-            sanitized = _sanitize_filename(raw_name)
-            if sanitized:
-                return sanitized
+    cd_name = parse_content_disposition_filename(headers.get("content-disposition"))
+    if cd_name:
+        return cd_name
 
     path = urlsplit(final_url).path
     for segment in reversed(path.split("/")):
         if segment:
-            sanitized = _sanitize_filename(unquote(segment))
+            sanitized = sanitize_filename(unquote(segment))
             if sanitized:
                 return sanitized
 
@@ -175,6 +143,9 @@ async def _probe_with_client(
                 get_resp.raise_for_status()
 
             final_url = str(get_resp.url)
+            cd_name = parse_content_disposition_filename(
+                get_resp.headers.get("content-disposition")
+            )
             return ProbeResult(
                 url=final_url,
                 total_size=total_size,
@@ -182,10 +153,14 @@ async def _probe_with_client(
                 accepts_ranges=accepts_ranges,
                 etag=get_resp.headers.get("etag"),
                 last_modified=get_resp.headers.get("last-modified"),
+                content_disposition_filename=cd_name,
             )
 
     resp.raise_for_status()
     final_url = str(resp.url)
+    cd_name = parse_content_disposition_filename(
+        resp.headers.get("content-disposition")
+    )
     return ProbeResult(
         url=final_url,
         total_size=_parse_content_length(resp.headers.get("content-length")),
@@ -193,6 +168,7 @@ async def _probe_with_client(
         accepts_ranges=_header_accepts_bytes(resp.headers.get("accept-ranges")),
         etag=resp.headers.get("etag"),
         last_modified=resp.headers.get("last-modified"),
+        content_disposition_filename=cd_name,
     )
 
 

@@ -2,7 +2,7 @@
 
 A fast, open-source multi-connection download manager for Windows built with Python, PySide6, and HTTPX, featuring browser capture for Chrome and Edge, crash-safe pause/resume, and SHA-256 verified auto-updates.
 
-- **Current Version:** `1.0.0`
+- **Current Version:** `1.1.0`
 - **Repository:** https://github.com/hassanrazapbg-hash/download-booster
 
 ## Overview & Key Features
@@ -18,13 +18,13 @@ A fast, open-source multi-connection download manager for Windows built with Pyt
 
 ## Quick Install (Windows — Recommended)
 
-1. Download `DownloadBooster-Setup-v1.0.0.exe` (and optionally `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/hassanrazapbg-hash/download-booster/releases).
+1. Download `DownloadBooster-Setup-v1.1.0.exe` (and optionally `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/hassanrazapbg-hash/download-booster/releases).
 2. *(Optional)* Verify the installer checksum in PowerShell before running:
    ```powershell
-   Get-FileHash DownloadBooster-Setup-v1.0.0.exe -Algorithm SHA256
+   Get-FileHash DownloadBooster-Setup-v1.1.0.exe -Algorithm SHA256
    ```
-   Confirm the returned hash matches the entry for `DownloadBooster-Setup-v1.0.0.exe` in `SHA256SUMS.txt`.
-3. Run `DownloadBooster-Setup-v1.0.0.exe`. It performs a per-user install with **no administrator privileges required**.
+   Confirm the returned hash matches the entry for `DownloadBooster-Setup-v1.1.0.exe` in `SHA256SUMS.txt`.
+3. Run `DownloadBooster-Setup-v1.1.0.exe` and accept the Windows UAC prompt to install Download Booster (with bundled `yt-dlp` and portable `ffmpeg.exe`) to `Program Files\Download Booster`.
 4. Launch **Download Booster** from the Start Menu or Desktop shortcut.
 
 ## Browser Extension Setup (Chrome & Edge)
@@ -35,6 +35,11 @@ A fast, open-source multi-connection download manager for Windows built with Pyt
 4. Click **Load unpacked** and select the `extension/` folder.
 5. Open **Download Booster**, go to **Settings -> Browser Integration**, and copy the **Auth Token**.
 6. Click the **Download Booster** extension icon in your browser toolbar, paste the **Auth Token** into the extension popup, and click **Test Connection** to verify the link.
+
+## Video & YouTube Quality Downloader
+
+- **Floating Browser Button (Unpacked / GitHub Extension Users):** When using the unpacked extension (from `extension/` or `DownloadBooster-Extension-v1.1.0.zip`), a floating **"Download this video"** button appears on supported video pages (such as YouTube and HTML5 `<video>` sites) to send the video straight to Download Booster's quality picker.
+- **Desktop Quality Picker (`Add URL -> Fetch Video Qualities`):** In the desktop app, open **Add URL**, paste any YouTube or web video URL, and click **Fetch Video Qualities** to pick the resolution or audio format (`1080p`, `720p`, `MP3 Audio`, etc.). Portable `ffmpeg.exe` and `yt-dlp` are bundled directly in the Windows installer for automatic video+audio merging and MP3 conversion.
 
 ## Auto-Updates
 

@@ -953,7 +953,7 @@ class MainWindow(QMainWindow):
 
     def _connect_bridge(self) -> None:
         self.bridge.downloads_loaded.connect(self._on_downloads_loaded)
-        self.bridge.download_added.connect(self._on_download_upserted)
+        self.bridge.download_added.connect(self._on_download_added)
         self.bridge.download_updated.connect(self._on_download_upserted)
         self.bridge.download_progress.connect(self._on_download_progress)
         self.bridge.download_removed.connect(self._on_download_removed)
@@ -1065,6 +1065,23 @@ class MainWindow(QMainWindow):
         self._update_action_states()
         self._refresh_status_stats()
 
+    def _on_download_added(self, snapshot: DownloadSnapshot) -> None:
+        self._on_download_upserted(snapshot)
+        if (
+            not self._is_shutting_down
+            and (not self.isVisible() or self.isMinimized())
+            and hasattr(self, "tray_icon")
+            and self.tray_icon is not None
+            and QSystemTrayIcon.isSystemTrayAvailable()
+            and self.tray_icon.isVisible()
+        ):
+            self.tray_icon.showMessage(
+                "Download Booster",
+                f"Download Started: {snapshot.filename}",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+
     def _on_download_upserted(self, snapshot: DownloadSnapshot) -> None:
         self.table_model.upsert_download(snapshot)
         self._update_item_count()
@@ -1097,10 +1114,27 @@ class MainWindow(QMainWindow):
         )
 
     def _on_add_url(self) -> None:
-        dialog = AddUrlDialog(self.bridge.settings.download_dir, self)
+        dialog = AddUrlDialog(
+            self.bridge.settings.download_dir,
+            self,
+            probe_media_fn=self.bridge.probe_media,
+        )
         if dialog.exec() != AddUrlDialog.DialogCode.Accepted:
             return
         values = dialog.get_values()
+        media = values.get("media")
+        if isinstance(media, dict) and media.get("format_selector"):
+            self.bridge.enqueue_media(
+                values["url"],
+                media["format_selector"],
+                mode=media.get("mode", "video"),
+                quality_label=media.get("quality_label", ""),
+                title=media.get("title", ""),
+                folder=values["folder"],
+                priority=values["priority"],
+                auto_start=values["start_now"],
+            )
+            return
         self.bridge.enqueue(
             values["url"],
             filename=values["filename"],

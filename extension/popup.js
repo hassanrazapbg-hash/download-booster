@@ -2,6 +2,7 @@
 
 const DEFAULTS = {
   enabled: true,
+  showVideoButton: true,
   port: 45678,
   token: "",
   minSizeMB: 1
@@ -12,6 +13,7 @@ const SAVE_DEBOUNCE_MS = 300;
 
 document.addEventListener("DOMContentLoaded", () => {
   const enabledInput = document.getElementById("enabled");
+  const showVideoButtonInput = document.getElementById("showVideoButton");
   const portInput = document.getElementById("port");
   const minSizeInput = document.getElementById("minSizeMB");
   const tokenInput = document.getElementById("token");
@@ -40,6 +42,7 @@ document.addEventListener("DOMContentLoaded", () => {
       valid: true,
       config: {
         enabled: Boolean(enabledInput.checked),
+        showVideoButton: Boolean(showVideoButtonInput.checked),
         port,
         minSizeMB,
         token: tokenInput.value.trim()
@@ -131,6 +134,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   chrome.storage.local.get(DEFAULTS, (items) => {
     enabledInput.checked = Boolean(items.enabled);
+    showVideoButtonInput.checked = items.showVideoButton !== false;
     portInput.value = String(items.port ?? DEFAULTS.port);
     minSizeInput.value = String(items.minSizeMB ?? DEFAULTS.minSizeMB);
     const savedToken = typeof items.token === "string" ? items.token : "";
@@ -141,6 +145,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   enabledInput.addEventListener("change", () => saveForm(true));
+  showVideoButtonInput.addEventListener("change", () => saveForm(true));
   portInput.addEventListener("change", () => saveForm(true));
   minSizeInput.addEventListener("change", () => saveForm(true));
   tokenInput.addEventListener("change", () => saveForm(true));

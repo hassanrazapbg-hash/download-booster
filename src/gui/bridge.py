@@ -11,8 +11,14 @@ from typing import Any
 import httpx
 from PySide6.QtCore import QObject, Signal
 
+from .. import media_engine
 from ..engine import ProgressInfo
-from ..local_api import BridgeAddRequest, LocalApiServer
+from ..local_api import (
+    BridgeAddRequest,
+    BridgeMediaDownloadRequest,
+    BridgeMediaProbeRequest,
+    LocalApiServer,
+)
 from ..prober import _extract_filename
 from ..queue_manager import QueueManager
 from ..settings import AppSettings, SettingsManager
@@ -75,6 +81,7 @@ class DownloadSnapshot:
     updated_at: str
     speed_limit_bps: int | None
     error_message: str | None = None
+    media_options_json: str | None = None
 
 
 class AsyncDownloadBridge(QObject):
@@ -152,6 +159,28 @@ class AsyncDownloadBridge(QObject):
         snapshot = fut.result(timeout=10.0)
         return snapshot.id
 
+    def _handle_api_media_probe(self, req: BridgeMediaProbeRequest) -> dict[str, Any]:
+        fut = self.probe_media(
+            req.url,
+            headers=req.headers,
+            timeout=req.timeout,
+        )
+        return fut.result(timeout=max(20.0, float(req.timeout) + 5.0))
+
+    def _handle_api_media_download(self, req: BridgeMediaDownloadRequest) -> str:
+        fut = self.enqueue_media(
+            req.url,
+            req.format_selector,
+            mode=req.mode,
+            quality_label=req.quality_label,
+            title=req.title,
+            folder=req.save_dir,
+            headers=req.headers,
+            auto_start=True,
+        )
+        snapshot = fut.result(timeout=10.0)
+        return snapshot.id
+
     def _sync_local_api(self, settings: AppSettings) -> None:
         with self._lock:
             current = self._api_server
@@ -179,6 +208,9 @@ class AsyncDownloadBridge(QObject):
                 port=settings.bridge_port,
                 token=settings.bridge_token,
                 on_add=self._handle_api_add,
+                queue_manager=self._manager,
+                on_media_probe=self._handle_api_media_probe,
+                on_media_download=self._handle_api_media_download,
             )
             try:
                 server.start()
@@ -388,6 +420,7 @@ class AsyncDownloadBridge(QObject):
             updated_at=record.updated_at,
             speed_limit_bps=record.speed_limit_bps,
             error_message=error_message,
+            media_options_json=record.media_options_json,
         )
 
     def _emit_stats(self) -> None:
@@ -523,6 +556,82 @@ class AsyncDownloadBridge(QObject):
                 speed_limit_bps=speed_limit_bps,
                 headers=headers,
                 save_dir=target_dir if using_custom_folder else None,
+                auto_start=False,
+            )
+
+            snapshot = self._build_snapshot(record)
+            self._safe_emit(self.download_added, snapshot)
+            if auto_start:
+                manager.dispatch()
+            self._emit_stats()
+            return snapshot
+
+        return self._submit(_op())
+
+    def probe_media(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> Future[dict[str, Any]]:
+        async def _op() -> dict[str, Any]:
+            return await asyncio.to_thread(
+                media_engine.probe_media,
+                url.strip(),
+                headers=headers,
+                timeout=timeout,
+            )
+
+        return self._submit(_op())
+
+    def enqueue_media(
+        self,
+        url: str,
+        format_selector: str,
+        *,
+        mode: str = "video",
+        quality_label: str = "",
+        title: str = "",
+        folder: str | None = None,
+        priority: int = 0,
+        speed_limit_bps: int | None = None,
+        headers: dict[str, str] | None = None,
+        auto_start: bool = True,
+    ) -> Future[DownloadSnapshot]:
+        async def _op() -> DownloadSnapshot:
+            manager = self._manager
+            if manager is None:
+                raise RuntimeError("QueueManager is not initialized")
+
+            clean_folder = folder.strip() if folder and folder.strip() else None
+            original_dir = manager.download_dir
+            using_custom_folder = False
+
+            if clean_folder is not None:
+                target_dir = Path(clean_folder)
+                try:
+                    using_custom_folder = (
+                        target_dir.resolve() != original_dir.resolve()
+                    )
+                except OSError:
+                    using_custom_folder = target_dir != original_dir
+            else:
+                target_dir = original_dir
+
+            if using_custom_folder:
+                target_dir.mkdir(parents=True, exist_ok=True)
+
+            record = manager.enqueue_media(
+                url.strip(),
+                format_selector,
+                mode=mode,
+                quality_label=quality_label,
+                title=title,
+                save_dir=target_dir if using_custom_folder else None,
+                headers=headers,
+                priority=priority,
+                speed_limit_bps=speed_limit_bps,
                 auto_start=False,
             )
 

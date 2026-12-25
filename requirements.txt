@@ -2,3 +2,5 @@ httpx
 pytest
 pytest-asyncio
 PySide6
+yt-dlp[default]
+imageio-ffmpeg

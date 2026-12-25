@@ -1,0 +1,925 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from typing import Any
+from urllib.parse import urlparse
+
+from .categorizer import resolve_duplicate_path
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f]")
+_FORBIDDEN_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
+_WHITESPACE_RE = re.compile(r"\s+")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_YOUTUBE_HOSTS = frozenset({"youtube.com", "youtu.be", "youtube-nocookie.com"})
+_YOUTUBE_SAFE_HEADERS = frozenset({"user-agent", "referer", "accept-language"})
+_NON_MEDIA_EXTS = frozenset(
+    {"mhtml", "vtt", "srt", "ttml", "srv1", "srv2", "srv3", "json3", "jpg", "jpeg", "png", "webp"}
+)
+_DIRECT_PROTOCOLS = frozenset({"http", "https"})
+_COMMON_WINDOWS_NODE = Path(r"C:\Program Files\nodejs\node.exe")
+
+
+def resolve_js_runtimes() -> dict[str, dict[str, str]]:
+    """Detect available JavaScript runtimes in priority order for yt-dlp EJS."""
+    runtime_specs: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+        ("deno", ("deno.exe", "deno"), ("deno",)),
+        ("node", ("node.exe", "node"), ("node",)),
+        ("quickjs", ("qjs.exe", "qjs", "quickjs.exe", "quickjs"), ("qjs", "quickjs")),
+    )
+
+    bundle_dirs: list[Path] = []
+    if getattr(sys, "frozen", False):
+        bundle_dirs.append(Path(sys.executable).resolve().parent)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundle_dirs.append(Path(meipass))
+
+    runtimes: dict[str, dict[str, str]] = {}
+    for key, bundle_names, which_names in runtime_specs:
+        found: str | None = None
+        for bdir in bundle_dirs:
+            for name in bundle_names:
+                candidate = bdir / name
+                if candidate.is_file():
+                    found = str(candidate)
+                    break
+            if found:
+                break
+
+        if not found:
+            for name in which_names:
+                resolved = shutil.which(name)
+                if resolved:
+                    found = resolved
+                    break
+
+        if not found and key == "node" and _COMMON_WINDOWS_NODE.is_file():
+            found = str(_COMMON_WINDOWS_NODE)
+
+        if found:
+            runtimes[key] = {"path": found}
+
+    return runtimes
+
+
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in _YOUTUBE_HOSTS or any(host.endswith(f".{h}") for h in _YOUTUBE_HOSTS)
+
+
+def _sanitize_headers_for_url(
+    url: str,
+    headers: dict[str, str] | None,
+) -> dict[str, str]:
+    if not headers:
+        return {}
+    if _is_youtube_url(url):
+        return {
+            k: v
+            for k, v in headers.items()
+            if k.lower() in _YOUTUBE_SAFE_HEADERS and v
+        }
+    return dict(headers)
+
+
+def _is_playable_format(fmt: dict[str, Any]) -> bool:
+    if fmt.get("has_drm"):
+        return False
+    if str(fmt.get("ext") or "").lower() in _NON_MEDIA_EXTS:
+        return False
+    if str(fmt.get("protocol") or "").lower() == "mhtml":
+        return False
+    if "storyboard" in str(fmt.get("format_note") or "").lower():
+        return False
+    if str(fmt.get("format_id") or "").lower().startswith("sb"):
+        return False
+    if str(fmt.get("vcodec") or "").lower().startswith("images"):
+        return False
+    if fmt.get("vcodec") == "none" and fmt.get("acodec") == "none":
+        return False
+    return True
+
+
+def _with_format_fallback(selector: str, mode: str) -> str:
+    parts = [part.strip() for part in str(selector or "").split("/") if part.strip()]
+    if not parts:
+        return "bestaudio/best" if mode == "audio" else "bestvideo+bestaudio/best"
+    if parts[-1] != "best":
+        parts.append("best")
+    return "/".join(parts)
+
+
+class MediaError(Exception):
+    """Raised when probing or downloading media fails."""
+
+
+class MediaCancelled(MediaError):
+    """Raised when a media download is cancelled cooperatively."""
+
+
+def resolve_ffmpeg_path() -> str | None:
+    """Resolve an ffmpeg executable from bundle, PATH, or imageio-ffmpeg."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend((exe_dir / "ffmpeg.exe", exe_dir / "ffmpeg"))
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        meipass_dir = Path(meipass)
+        candidates.extend((meipass_dir / "ffmpeg.exe", meipass_dir / "ffmpeg"))
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return str(exe)
+    except Exception:
+        pass
+
+    return None
+
+
+def sanitize_media_filename(title: str, default: str = "media") -> str:
+    """Sanitize a media title into a safe Windows filename stem."""
+    cleaned = _CONTROL_CHARS_RE.sub("", str(title or ""))
+    cleaned = _FORBIDDEN_CHARS_RE.sub("_", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip().rstrip(". ")
+
+    if not cleaned:
+        return default
+
+    stem_head = cleaned.split(".", 1)[0].upper()
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES or stem_head in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}_"
+
+    cleaned = cleaned[:160].rstrip(". ")
+    return cleaned or default
+
+
+def _validate_http_url(url: str) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url must be a non-empty HTTP/HTTPS URL")
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("url must use http:// or https:// scheme")
+    return cleaned
+
+
+def _format_size(fmt: dict[str, Any]) -> int | None:
+    raw = fmt.get("filesize")
+    if raw is None:
+        raw = fmt.get("filesize_approx")
+    if raw is None:
+        return None
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
+
+
+def _height_label(height: int) -> str:
+    if height == 4320:
+        return "4320p (8K)"
+    if height == 2160:
+        return "2160p (4K)"
+    return f"{height}p"
+
+
+def probe_media(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Probe a media URL with yt-dlp and return deduplicated quality options."""
+    cleaned_url = _validate_http_url(url)
+
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": timeout,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "format": None,
+        "js_runtimes": resolve_js_runtimes(),
+        "remote_components": ["ejs:github"],
+    }
+    safe_headers = _sanitize_headers_for_url(cleaned_url, headers)
+    if safe_headers:
+        ydl_opts["http_headers"] = safe_headers
+
+    try:
+        import yt_dlp
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(cleaned_url, download=False)
+    except MediaError:
+        raise
+    except Exception as exc:
+        raise MediaError(str(exc)) from exc
+
+    if not isinstance(info, dict):
+        raise MediaError("Failed to extract media info")
+
+    if info.get("entries") and not info.get("formats"):
+        first_entry = next(
+            (entry for entry in info["entries"] if isinstance(entry, dict)),
+            None,
+        )
+        if first_entry is None:
+            raise MediaError("No playable media entries found")
+        info = first_entry
+
+    has_ffmpeg = resolve_ffmpeg_path() is not None
+    raw_formats = [
+        f
+        for f in (info.get("formats") or [])
+        if isinstance(f, dict) and _is_playable_format(f)
+    ]
+
+    best_audio_size: int | None = None
+    for fmt in raw_formats:
+        vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
+        if vcodec == "none" and acodec not in (None, "none"):
+            size = _format_size(fmt)
+            if size is not None and (best_audio_size is None or size > best_audio_size):
+                best_audio_size = size
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for fmt in raw_formats:
+        if fmt.get("vcodec") == "none":
+            continue
+        raw_height = fmt.get("height")
+        try:
+            height = int(raw_height) if raw_height is not None else 0
+        except (TypeError, ValueError):
+            height = 0
+        if height <= 0:
+            continue
+        grouped.setdefault(height, []).append(fmt)
+
+    options: list[dict[str, Any]] = []
+    for height in sorted(grouped.keys(), reverse=True):
+        candidates = grouped[height]
+        if not has_ffmpeg:
+            progressive = [
+                f for f in candidates if f.get("acodec") not in (None, "none")
+            ]
+            if progressive:
+                candidates = progressive
+
+        est_size: int | None = None
+        for fmt in candidates:
+            size = _format_size(fmt)
+            if size is None:
+                continue
+            if (
+                has_ffmpeg
+                and fmt.get("acodec") in (None, "none")
+                and best_audio_size is not None
+            ):
+                size += best_audio_size
+            if est_size is None or size > est_size:
+                est_size = size
+
+        selector = (
+            f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
+            if has_ffmpeg
+            else f"best[height<={height}]/best"
+        )
+        options.append(
+            {
+                "format_selector": selector,
+                "mode": "video",
+                "ext": "mp4",
+                "height": height,
+                "filesize_approx": est_size,
+                "label": _height_label(height),
+            }
+        )
+
+    if not options:
+        raw_fallback_size = info.get("filesize")
+        if raw_fallback_size is None:
+            raw_fallback_size = info.get("filesize_approx")
+        fallback_size = int(raw_fallback_size) if raw_fallback_size else None
+        options.append(
+            {
+                "format_selector": "bestvideo+bestaudio/best" if has_ffmpeg else "best",
+                "mode": "video",
+                "ext": "mp4",
+                "height": None,
+                "filesize_approx": fallback_size,
+                "label": "Best Video",
+            }
+        )
+
+    options.append(
+        {
+            "format_selector": "bestaudio/best",
+            "mode": "audio",
+            "ext": "mp3" if has_ffmpeg else "m4a",
+            "height": None,
+            "filesize_approx": best_audio_size,
+            "label": "Audio Only (MP3)" if has_ffmpeg else "Audio Only (M4A)",
+        }
+    )
+
+    return {
+        "title": str(info.get("title") or "Untitled Media").strip(),
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "uploader": info.get("uploader") or info.get("channel"),
+        "webpage_url": info.get("webpage_url") or cleaned_url,
+        "ffmpeg_available": has_ffmpeg,
+        "formats": options,
+    }
+
+
+def _cleanup_partial_files(dest_dir: Path, stem: str) -> None:
+    try:
+        for entry in dest_dir.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name.startswith(stem) and (
+                name.endswith(".part") or ".part-" in name or name.endswith(".ytdl")
+            ):
+                entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _run_ffmpeg(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        **kwargs,
+    )
+
+
+def _move_file(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() == dst.resolve():
+        return dst
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.move(str(src), str(dst))
+    return dst
+
+
+def resolve_media_streams(
+    url: str,
+    format_selector: str,
+    mode: str = "video",
+    headers: dict[str, str] | None = None,
+    pinned_format_ids: list[str] | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Resolve media URL into direct HTTP(S) stream descriptor(s) when possible."""
+    cleaned_url = _validate_http_url(url)
+    normalized_mode = (mode or "video").strip().lower()
+    if normalized_mode not in {"video", "audio"}:
+        raise ValueError("mode must be 'video' or 'audio'")
+
+    selector = str(format_selector or "").strip()
+    if not selector:
+        raise ValueError("format_selector must be a non-empty string")
+
+    base_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": timeout,
+        "skip_download": True,
+        "js_runtimes": resolve_js_runtimes(),
+        "remote_components": ["ejs:github"],
+    }
+    safe_headers = _sanitize_headers_for_url(cleaned_url, headers)
+    if safe_headers:
+        base_opts["http_headers"] = safe_headers
+
+    clean_pinned = [
+        str(fid).strip()
+        for fid in (pinned_format_ids or [])
+        if str(fid).strip()
+    ]
+    fallback_selector = _with_format_fallback(selector, normalized_mode)
+
+    try:
+        import yt_dlp
+    except Exception as exc:
+        raise MediaError(str(exc)) from exc
+
+    def _extract(fmt_selector: str) -> dict[str, Any]:
+        opts = dict(base_opts)
+        opts["format"] = fmt_selector
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            extracted = ydl.extract_info(cleaned_url, download=False)
+        if not isinstance(extracted, dict):
+            raise MediaError("Failed to extract media info")
+        if (
+            extracted.get("entries")
+            and not extracted.get("requested_formats")
+            and not extracted.get("url")
+        ):
+            first_entry = next(
+                (entry for entry in extracted["entries"] if isinstance(entry, dict)),
+                None,
+            )
+            if first_entry is None:
+                raise MediaError("No playable media entries found")
+            extracted = first_entry
+        return extracted
+
+    def _extract_raw_streams(extracted: dict[str, Any]) -> list[dict[str, Any]]:
+        req_formats = [
+            f for f in (extracted.get("requested_formats") or []) if isinstance(f, dict)
+        ]
+        return req_formats if req_formats else [extracted]
+
+    info: dict[str, Any] | None = None
+    if clean_pinned:
+        pinned_selector = "+".join(clean_pinned)
+        try:
+            candidate = _extract(pinned_selector)
+            cand_streams = _extract_raw_streams(candidate)
+            if cand_streams and any(str(s.get("url") or "").strip() for s in cand_streams):
+                info = candidate
+        except Exception:
+            info = None
+
+    if info is None:
+        try:
+            info = _extract(fallback_selector)
+        except MediaError:
+            raise
+        except Exception as exc:
+            raise MediaError(str(exc)) from exc
+
+    raw_streams = _extract_raw_streams(info)
+    streams: list[dict[str, Any]] = []
+    direct_flags: list[bool] = []
+    info_headers = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+
+    for index, stream in enumerate(raw_streams):
+        stream_url = str(stream.get("url") or "").strip()
+        parsed = urlparse(stream_url)
+        has_http_url = parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+        protocol = str(stream.get("protocol") or "").strip().lower()
+        stream_direct = (
+            has_http_url
+            and protocol in _DIRECT_PROTOCOLS
+            and not stream.get("fragments")
+        )
+        direct_flags.append(stream_direct)
+
+        vcodec = str(stream.get("vcodec") or "none")
+        acodec = str(stream.get("acodec") or "none")
+        if len(raw_streams) >= 2:
+            if vcodec not in ("", "none") and acodec in ("", "none"):
+                role = "video"
+            elif vcodec in ("", "none") and acodec not in ("", "none"):
+                role = "audio"
+            else:
+                role = "video" if index == 0 else "audio"
+        else:
+            if normalized_mode == "audio" or (
+                vcodec in ("", "none") and acodec not in ("", "none")
+            ):
+                role = "audio"
+            elif vcodec not in ("", "none") and acodec in ("", "none"):
+                role = "video"
+            else:
+                role = "media"
+
+        merged_headers: dict[str, str] = {}
+        for source in (safe_headers, info_headers, stream.get("http_headers")):
+            if isinstance(source, dict):
+                for key, value in source.items():
+                    if key is not None and value is not None:
+                        merged_headers[str(key)] = str(value)
+
+        ext = (
+            str(stream.get("ext") or ("m4a" if role == "audio" else "mp4"))
+            .strip()
+            .lower()
+            or "mp4"
+        )
+        streams.append(
+            {
+                "role": role,
+                "format_id": str(stream.get("format_id") or "").strip(),
+                "url": stream_url,
+                "ext": ext,
+                "filesize": _format_size(stream),
+                "http_headers": merged_headers,
+                "vcodec": vcodec,
+                "acodec": acodec,
+            }
+        )
+
+    is_direct = bool(streams) and all(direct_flags)
+    return {
+        "title": str(info.get("title") or "Untitled Media").strip(),
+        "is_direct": is_direct,
+        "streams": streams,
+    }
+
+
+def merge_media_streams(
+    video_path: Path | None,
+    audio_path: Path | None,
+    output_path: Path,
+    mode: str = "video",
+    ffmpeg_path: str | None = None,
+) -> Path:
+    """Mux/remux/convert downloaded media streams into output_path."""
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    v_path = Path(video_path) if video_path is not None else None
+    a_path = Path(audio_path) if audio_path is not None else None
+    normalized_mode = (mode or "video").strip().lower()
+    if normalized_mode not in {"video", "audio"}:
+        raise ValueError("mode must be 'video' or 'audio'")
+
+    ffmpeg = ffmpeg_path or resolve_ffmpeg_path()
+
+    if normalized_mode == "video" and v_path is not None and a_path is not None:
+        if not ffmpeg:
+            raise MediaError("ffmpeg is required to merge video and audio streams")
+        copy_cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(v_path),
+            "-i",
+            str(a_path),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        proc = _run_ffmpeg(copy_cmd)
+        if proc.returncode != 0:
+            aac_cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(v_path),
+                "-i",
+                str(a_path),
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            proc = _run_ffmpeg(aac_cmd)
+            if proc.returncode != 0:
+                stderr_text = proc.stderr.decode(errors="replace").strip()
+                raise MediaError(f"ffmpeg merge failed: {stderr_text or proc.returncode}")
+        return out_path
+
+    if normalized_mode == "video":
+        src = v_path or a_path
+        if src is None:
+            raise MediaError("No input stream provided for merge")
+        if src.suffix.lower() == ".mp4" and out_path.suffix.lower() == ".mp4":
+            return _move_file(src, out_path)
+        if ffmpeg:
+            copy_cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(src),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            proc = _run_ffmpeg(copy_cmd)
+            if proc.returncode != 0:
+                aac_cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(src),
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+                proc = _run_ffmpeg(aac_cmd)
+                if proc.returncode != 0:
+                    stderr_text = proc.stderr.decode(errors="replace").strip()
+                    raise MediaError(f"ffmpeg remux failed: {stderr_text or proc.returncode}")
+            return out_path
+        fallback_out = out_path.with_suffix(src.suffix) if src.suffix else out_path
+        return _move_file(src, fallback_out)
+
+    # normalized_mode == "audio"
+    src = a_path or v_path
+    if src is None:
+        raise MediaError("No audio stream provided")
+    if ffmpeg:
+        mp3_cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(src),
+            "-vn",
+            "-codec:a",
+            "libmp3lame",
+            "-qscale:a",
+            "2",
+            str(out_path),
+        ]
+        proc = _run_ffmpeg(mp3_cmd)
+        if proc.returncode != 0:
+            stderr_text = proc.stderr.decode(errors="replace").strip()
+            raise MediaError(f"ffmpeg audio conversion failed: {stderr_text or proc.returncode}")
+        return out_path
+    return _move_file(src, out_path)
+
+
+def download_media(
+    url: str,
+    dest_dir: str | Path,
+    format_selector: str,
+    mode: str = "video",
+    title: str | None = None,
+    headers: dict[str, str] | None = None,
+    progress_cb: Callable[[int, int | None, float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    resume_stem: str | None = None,
+) -> Path:
+    """Download video or audio media via yt-dlp + optional ffmpeg."""
+    cleaned_url = _validate_http_url(url)
+    normalized_mode = (mode or "video").strip().lower()
+    if normalized_mode not in {"video", "audio"}:
+        raise ValueError("mode must be 'video' or 'audio'")
+
+    selector = str(format_selector or "").strip()
+    if not selector:
+        raise ValueError("format_selector must be a non-empty string")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise MediaCancelled("Media download cancelled")
+
+    target_dir = Path(dest_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_path = resolve_ffmpeg_path()
+    target_ext = (
+        "mp3"
+        if normalized_mode == "audio" and ffmpeg_path
+        else ("m4a" if normalized_mode == "audio" else "mp4")
+    )
+
+    clean_resume_stem = str(resume_stem or "").strip()
+    planned_path: Path | None = None
+    if clean_resume_stem:
+        planned_path = target_dir / f"{clean_resume_stem}.{target_ext}"
+        outtmpl = str(target_dir / clean_resume_stem) + ".%(ext)s"
+    elif title and str(title).strip():
+        safe_stem = sanitize_media_filename(title)
+        planned_path = resolve_duplicate_path(target_dir / f"{safe_stem}.{target_ext}")
+        outtmpl = str(planned_path.with_suffix("")) + ".%(ext)s"
+    else:
+        outtmpl = str(target_dir / "%(title).160B.%(ext)s")
+
+    captured_filepath: list[Path] = []
+
+    def _progress_hook(d: dict[str, Any]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise MediaCancelled("Media download cancelled")
+
+        downloaded = int(d.get("downloaded_bytes") or 0)
+        raw_total = d.get("total_bytes")
+        if raw_total is None:
+            raw_total = d.get("total_bytes_estimate")
+        total = int(raw_total) if raw_total is not None else None
+        speed = float(d.get("speed") or 0.0)
+        raw_eta = d.get("eta")
+        eta = float(raw_eta) if raw_eta is not None else None
+
+        raw_status = str(d.get("status") or "")
+        if raw_status == "downloading":
+            status_text = "Downloading"
+        elif raw_status == "finished":
+            status_text = "Processing"
+        elif raw_status == "error":
+            status_text = "Error"
+        else:
+            status_text = raw_status or "Downloading"
+
+        if progress_cb is not None:
+            progress_cb(downloaded, total, speed, eta, status_text)
+
+    def _postprocessor_hook(d: dict[str, Any]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise MediaCancelled("Media download cancelled")
+
+        info_dict = d.get("info_dict") or {}
+        if isinstance(info_dict, dict):
+            fp = info_dict.get("filepath")
+            if fp:
+                captured_filepath.append(Path(fp))
+
+        if d.get("status") == "started" and progress_cb is not None:
+            progress_cb(0, None, 0.0, None, "Merging / Converting")
+
+    effective_selector = _with_format_fallback(selector, normalized_mode)
+
+    ydl_opts: dict[str, Any] = {
+        "format": effective_selector,
+        "outtmpl": outtmpl,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "continuedl": True,
+        "nopart": False,
+        "overwrites": False,
+        "concurrent_fragment_downloads": 8,
+        "windowsfilenames": True,
+        "js_runtimes": resolve_js_runtimes(),
+        "remote_components": ["ejs:github"],
+        "progress_hooks": [_progress_hook],
+        "postprocessor_hooks": [_postprocessor_hook],
+    }
+    safe_headers = _sanitize_headers_for_url(cleaned_url, headers)
+    if safe_headers:
+        ydl_opts["http_headers"] = safe_headers
+    if ffmpeg_path:
+        ydl_opts["ffmpeg_location"] = ffmpeg_path
+        if normalized_mode == "video":
+            ydl_opts["merge_output_format"] = "mp4"
+        else:
+            ydl_opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+
+    try:
+        import yt_dlp
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(cleaned_url, download=True)
+            prepared_name: str | None = None
+            if isinstance(info, dict):
+                try:
+                    prepared_name = ydl.prepare_filename(info)
+                except Exception:
+                    prepared_name = None
+    except MediaCancelled:
+        if planned_path is not None and not clean_resume_stem:
+            _cleanup_partial_files(target_dir, planned_path.stem)
+        raise
+    except Exception as exc:
+        raise MediaError(str(exc)) from exc
+
+    final_path = _resolve_final_path(
+        info=info if isinstance(info, dict) else {},
+        captured_filepath=captured_filepath,
+        planned_path=planned_path,
+        prepared_name=prepared_name,
+        mode=normalized_mode,
+        ffmpeg_path=ffmpeg_path,
+    )
+
+    if cancel_event is not None and cancel_event.is_set():
+        if not clean_resume_stem:
+            if final_path is not None:
+                final_path.unlink(missing_ok=True)
+            if planned_path is not None:
+                _cleanup_partial_files(target_dir, planned_path.stem)
+        raise MediaCancelled("Media download cancelled")
+
+    if final_path is None:
+        raise MediaError("Could not determine downloaded media file path")
+
+    if progress_cb is not None and final_path.exists():
+        size = final_path.stat().st_size
+        progress_cb(size, size, 0.0, 0.0, "Completed")
+
+    return final_path
+
+
+def _resolve_final_path(
+    *,
+    info: dict[str, Any],
+    captured_filepath: list[Path],
+    planned_path: Path | None,
+    prepared_name: str | None,
+    mode: str,
+    ffmpeg_path: str | None,
+) -> Path | None:
+    # 1. Last postprocessor-reported filepath if it exists.
+    for candidate in reversed(captured_filepath):
+        if candidate.exists():
+            return candidate
+
+    # 2. First entry in requested_downloads.
+    req_downloads = info.get("requested_downloads")
+    if isinstance(req_downloads, list) and req_downloads:
+        first = req_downloads[0]
+        if isinstance(first, dict):
+            existing_candidate: Path | None = None
+            first_candidate: Path | None = None
+            for key in ("filepath", "filename"):
+                raw = first.get(key)
+                if raw:
+                    p = Path(raw)
+                    if first_candidate is None:
+                        first_candidate = p
+                    if p.exists():
+                        existing_candidate = p
+                        break
+            if existing_candidate is not None:
+                return existing_candidate
+            if first_candidate is not None:
+                return first_candidate
+
+    # 3. Direct info filepath/_filename.
+    for key in ("filepath", "_filename"):
+        raw = info.get(key)
+        if raw:
+            p = Path(raw)
+            if p.exists():
+                return p
+            return p
+
+    # 4. Planned path (exact or with extracted ext).
+    if planned_path is not None:
+        if planned_path.exists():
+            return planned_path
+        ext = info.get("ext")
+        if ext:
+            alt = planned_path.with_suffix(f".{ext}")
+            if alt.exists():
+                return alt
+
+    # 5. ydl.prepare_filename(info) (preferring merged/extracted suffix).
+    if prepared_name:
+        prepared = Path(prepared_name)
+        if ffmpeg_path:
+            target_suffix = ".mp3" if mode == "audio" else ".mp4"
+            converted = prepared.with_suffix(target_suffix)
+            if converted.exists():
+                return converted
+        if prepared.exists():
+            return prepared
+        return prepared
+
+    # 6. Fallback to planned path if known.
+    return planned_path

@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Download Booster Connector",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Intercepts browser downloads and forwards authenticated requests to Download Booster.",
   "homepage_url": "https://github.com/hassanrazapbg-hash/download-booster",
   "permissions": [
     "downloads",
     "cookies",
-    "storage"
+    "storage",
+    "notifications"
   ],
   "host_permissions": [
     "http://*/*",
@@ -16,6 +17,22 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

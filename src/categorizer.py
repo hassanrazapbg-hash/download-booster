@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 import os
 from pathlib import Path
+import re
+from urllib.parse import unquote
 
 CATEGORIES: tuple[str, ...] = (
     "Compressed",
@@ -116,6 +118,103 @@ EXTENSION_CATEGORIES: dict[str, str] = {
     ".vob": "Video",
     ".ogv": "Video",
 }
+
+
+_GENERIC_FILENAMES = frozenset(
+    {
+        "",
+        "download",
+        "download.bin",
+        "file",
+        "file.bin",
+        "uc",
+        "uc.bin",
+        "attachment",
+        "get",
+        "export",
+    }
+)
+_FILENAME_STAR_RE = re.compile(
+    r'(?:^|;)\s*filename\*\s*=\s*(?:"([^"]*)"|([^;\s]+))',
+    re.IGNORECASE,
+)
+_FILENAME_RE = re.compile(
+    r'(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))',
+    re.IGNORECASE,
+)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WIN_ILLEGAL_RE = re.compile(r'[<>:"|?*]')
+_DUP_SUFFIX_RE = re.compile(r"\s+\(\d+\)$")
+
+
+def sanitize_filename(raw: str | None) -> str | None:
+    """Sanitize a filename, stripping path traversal and OS-illegal characters."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    name = cleaned.replace("\\", "/").rsplit("/", 1)[-1]
+    name = _CTRL_CHARS_RE.sub("", name)
+    name = _WIN_ILLEGAL_RE.sub("_", name)
+    name = name.rstrip(". ").strip()
+    if not name or name in {".", ".."}:
+        return None
+    return name
+
+
+def parse_content_disposition_filename(header_value: str | None) -> str | None:
+    """Parse RFC 5987 (filename*) or plain filename from Content-Disposition."""
+    if not header_value:
+        return None
+    disposition = str(header_value)
+    star_match = _FILENAME_STAR_RE.search(disposition)
+    if star_match:
+        raw_star = (star_match.group(1) or star_match.group(2) or "").strip()
+        parts = raw_star.split("'", 2)
+        if len(parts) == 3:
+            charset, _lang, encoded_value = parts
+            enc = charset.strip() or "utf-8"
+            try:
+                decoded = unquote(encoded_value, encoding=enc, errors="replace")
+            except LookupError:
+                decoded = unquote(encoded_value, encoding="utf-8", errors="replace")
+        else:
+            decoded = unquote(raw_star, encoding="utf-8", errors="replace")
+        sanitized = sanitize_filename(decoded)
+        if sanitized:
+            return sanitized
+
+    plain_match = _FILENAME_RE.search(disposition)
+    if plain_match:
+        if plain_match.group(1) is not None:
+            raw_name = re.sub(r'\\(["\\])', r"\1", plain_match.group(1))
+        else:
+            raw_name = plain_match.group(2) or ""
+        sanitized = sanitize_filename(raw_name)
+        if sanitized:
+            return sanitized
+
+    return None
+
+
+def is_generic_filename(filename: str | None, candidate: str | None = None) -> bool:
+    """Return True if filename is missing, a generic placeholder, or lacks an extension."""
+    if not filename or not str(filename).strip():
+        return True
+    name = Path(str(filename).strip()).name
+    if not name:
+        return True
+    stem, suffix = _split_stem_and_suffix(name)
+    base_stem = _DUP_SUFFIX_RE.sub("", stem)
+    normalized = f"{base_stem}{suffix}".lower()
+    if normalized in _GENERIC_FILENAMES:
+        return True
+    if not suffix and candidate:
+        cand_suffix = Path(str(candidate)).suffix
+        if cand_suffix:
+            return True
+    return False
 
 
 def _normalize_extension_map(extension_map: Mapping[str, str] | None) -> dict[str, str]:

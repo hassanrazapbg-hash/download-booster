@@ -7,10 +7,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import shutil
 import time
 
 import httpx
 
+from .categorizer import (
+    is_generic_filename,
+    parse_content_disposition_filename,
+    resolve_duplicate_path,
+)
 from .prober import ProbeResult, _parse_content_length, probe_url
 from .storage import DownloadRecord, StateStore, serialize_headers
 from .throttle import BandwidthLimiter, acquire_limiters
@@ -102,6 +108,14 @@ class _LiveSegment:
         return max(0, self.end_byte - self.current_offset + 1)
 
 
+def _safe_replace(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.move(str(src), str(dst))
+
+
 def _clean_request_headers(headers: Mapping[str, str] | None) -> dict[str, str] | None:
     if not headers:
         return None
@@ -114,7 +128,20 @@ def _clean_request_headers(headers: Mapping[str, str] | None) -> dict[str, str] 
     return cleaned or None
 
 
-def _remote_file_changed(record: DownloadRecord, probe: ProbeResult) -> bool:
+def _remote_file_changed(
+    record: DownloadRecord,
+    probe: ProbeResult,
+    *,
+    allow_url_refresh: bool = False,
+    expected_total_size: int | None = None,
+) -> bool:
+    if allow_url_refresh:
+        size_to_match = (
+            expected_total_size if expected_total_size is not None else record.total_size
+        )
+        if size_to_match is not None and probe.total_size != size_to_match:
+            return True
+        return False
     if record.total_size is not None and probe.total_size != record.total_size:
         return True
     if (record.etag is not None or probe.etag is not None) and record.etag != probe.etag:
@@ -318,6 +345,7 @@ class DownloadEngine:
         download_limiter: BandwidthLimiter | None = None,
         flush_inline: bool = True,
         headers: Mapping[str, str] | None = None,
+        probe: ProbeResult | None = None,
     ) -> None:
         read_chunk_size = self._effective_chunk_size(global_limiter, download_limiter)
         extra_headers = _clean_request_headers(headers)
@@ -352,6 +380,15 @@ class DownloadEngine:
                         raise DownloadError(
                             f"Expected HTTP 206 for range {req_start}-{req_end}, got {resp.status_code}"
                         )
+
+                    if probe is not None and not probe.content_disposition_filename:
+                        cd_name = parse_content_disposition_filename(
+                            resp.headers.get("content-disposition")
+                        )
+                        if cd_name:
+                            probe.content_disposition_filename = cd_name
+                            if is_generic_filename(probe.filename, cd_name):
+                                probe.filename = cd_name
 
                     with open(part_path, "r+b", buffering=max(read_chunk_size, CHUNK_SIZE)) as handle:
                         handle.seek(seg.current_offset)
@@ -496,6 +533,13 @@ class DownloadEngine:
                 follow_redirects=True,
             ) as resp:
                 resp.raise_for_status()
+                cd_name = parse_content_disposition_filename(
+                    resp.headers.get("content-disposition")
+                )
+                if cd_name:
+                    probe.content_disposition_filename = cd_name
+                    if is_generic_filename(probe.filename, cd_name):
+                        probe.filename = cd_name
                 total_bytes = (
                     probe.total_size
                     if probe.total_size is not None
@@ -588,6 +632,9 @@ class DownloadEngine:
         restarted: bool,
         global_limiter: BandwidthLimiter | None = None,
         download_limiter: BandwidthLimiter | None = None,
+        max_connections: int | None = None,
+        manage_download_status: bool = True,
+        on_filename_resolved: Callable[[str], tuple[Path, Path] | None] | None = None,
     ) -> tuple[DownloadResult | None, bool]:
         assert probe.total_size is not None
         downloaded = initial_downloaded
@@ -663,7 +710,28 @@ class DownloadEngine:
 
         if not pending_queue:
             if all(seg.current_offset == seg.end_byte + 1 for seg in all_segments):
-                os.replace(part_path, dest_path)
+                if (
+                    manage_download_status
+                    and probe.content_disposition_filename
+                    and is_generic_filename(dest_path.name, probe.content_disposition_filename)
+                ):
+                    if on_filename_resolved is not None:
+                        resolved = on_filename_resolved(probe.content_disposition_filename)
+                        if resolved is not None:
+                            dest_path, _new_part = resolved
+                    else:
+                        new_dest = resolve_duplicate_path(
+                            dest_path.with_name(probe.content_disposition_filename)
+                        )
+                        if new_dest != dest_path:
+                            dest_path = new_dest
+                            if store is not None and download_id is not None:
+                                store.update_download(
+                                    download_id,
+                                    dest_path=dest_path,
+                                    temp_path=dest_path.with_name(f"{dest_path.name}.part"),
+                                )
+                _safe_replace(part_path, dest_path)
                 if store is not None and download_id is not None:
                     self._flush_all_segments(
                         store,
@@ -671,7 +739,8 @@ class DownloadEngine:
                         all_segments,
                         unfinished_status="completed",
                     )
-                    store.update_download(download_id, status="completed")
+                    if manage_download_status:
+                        store.update_download(download_id, status="completed")
                 elapsed = max(time.monotonic() - start_time, 1e-9)
                 emit(probe.total_size, probe.total_size, True)
                 return (
@@ -691,7 +760,10 @@ class DownloadEngine:
                 )
             raise DownloadError("Saved segment state is inconsistent with total file size")
 
-        num_workers = min(self.connections, len(pending_queue))
+        effective_connections = (
+            max(1, int(max_connections)) if max_connections is not None else self.connections
+        )
+        num_workers = min(effective_connections, len(pending_queue))
         effective_interval = (
             min(
                 self.checkpoint_interval,
@@ -731,6 +803,7 @@ class DownloadEngine:
                     global_limiter=global_limiter,
                     download_limiter=download_limiter,
                     flush_inline=not use_periodic_flusher,
+                    probe=probe,
                 )
                 if pause_event is not None and pause_event.is_set():
                     break
@@ -810,7 +883,8 @@ class DownloadEngine:
                     all_segments,
                     unfinished_status="paused",
                 )
-                store.update_download(download_id, status="paused")
+                if manage_download_status:
+                    store.update_download(download_id, status="paused")
             raise DownloadPaused(
                 download_id=download_id,
                 downloaded_bytes=downloaded,
@@ -826,7 +900,8 @@ class DownloadEngine:
                     all_segments,
                     unfinished_status="failed",
                 )
-                store.update_download(download_id, status="failed")
+                if manage_download_status:
+                    store.update_download(download_id, status="failed")
             else:
                 part_path.unlink(missing_ok=True)
             raise fatal_error
@@ -840,12 +915,35 @@ class DownloadEngine:
                     all_segments,
                     unfinished_status="failed",
                 )
-                store.update_download(download_id, status="failed")
+                if manage_download_status:
+                    store.update_download(download_id, status="failed")
             else:
                 part_path.unlink(missing_ok=True)
             raise DownloadError(f"{len(incomplete)} segment(s) finished with unexpected byte count")
 
-        os.replace(part_path, dest_path)
+        if (
+            manage_download_status
+            and probe.content_disposition_filename
+            and is_generic_filename(dest_path.name, probe.content_disposition_filename)
+        ):
+            if on_filename_resolved is not None:
+                resolved = on_filename_resolved(probe.content_disposition_filename)
+                if resolved is not None:
+                    dest_path, _new_part = resolved
+            else:
+                new_dest = resolve_duplicate_path(
+                    dest_path.with_name(probe.content_disposition_filename)
+                )
+                if new_dest != dest_path:
+                    dest_path = new_dest
+                    if store is not None and download_id is not None:
+                        store.update_download(
+                            download_id,
+                            dest_path=dest_path,
+                            temp_path=dest_path.with_name(f"{dest_path.name}.part"),
+                        )
+
+        _safe_replace(part_path, dest_path)
         if store is not None and download_id is not None:
             self._flush_all_segments(
                 store,
@@ -853,7 +951,8 @@ class DownloadEngine:
                 all_segments,
                 unfinished_status="completed",
             )
-            store.update_download(download_id, status="completed")
+            if manage_download_status:
+                store.update_download(download_id, status="completed")
 
         elapsed = max(time.monotonic() - start_time, 1e-9)
         emit(probe.total_size, probe.total_size, True)
@@ -887,6 +986,8 @@ class DownloadEngine:
         restarted: bool,
         global_limiter: BandwidthLimiter | None = None,
         download_limiter: BandwidthLimiter | None = None,
+        manage_download_status: bool = True,
+        on_filename_resolved: Callable[[str], tuple[Path, Path] | None] | None = None,
     ) -> DownloadResult:
         start_time = time.monotonic()
         emit = self._make_emitter(on_progress, start_time)
@@ -902,13 +1003,14 @@ class DownloadEngine:
             )
         except BaseException:
             if store is not None and download_id is not None:
-                store.update_download(download_id, status="failed")
+                if manage_download_status:
+                    store.update_download(download_id, status="failed")
             else:
                 part_path.unlink(missing_ok=True)
             raise
 
         if paused:
-            if store is not None and download_id is not None:
+            if store is not None and download_id is not None and manage_download_status:
                 store.update_download(download_id, status="paused")
             raise DownloadPaused(
                 download_id=download_id,
@@ -917,8 +1019,30 @@ class DownloadEngine:
                 temp_path=part_path,
             )
 
-        os.replace(part_path, dest_path)
-        if store is not None and download_id is not None:
+        if (
+            manage_download_status
+            and probe.content_disposition_filename
+            and is_generic_filename(dest_path.name, probe.content_disposition_filename)
+        ):
+            if on_filename_resolved is not None:
+                resolved = on_filename_resolved(probe.content_disposition_filename)
+                if resolved is not None:
+                    dest_path, _new_part = resolved
+            else:
+                new_dest = resolve_duplicate_path(
+                    dest_path.with_name(probe.content_disposition_filename)
+                )
+                if new_dest != dest_path:
+                    dest_path = new_dest
+                    if store is not None and download_id is not None:
+                        store.update_download(
+                            download_id,
+                            dest_path=dest_path,
+                            temp_path=dest_path.with_name(f"{dest_path.name}.part"),
+                        )
+
+        _safe_replace(part_path, dest_path)
+        if store is not None and download_id is not None and manage_download_status:
             store.update_download(download_id, status="completed")
 
         elapsed = max(time.monotonic() - start_time, 1e-9)
@@ -953,6 +1077,13 @@ class DownloadEngine:
             async with self._build_client(headers=clean_headers) as client:
                 probe = await probe_url(url, client=client, headers=clean_headers)
                 dest_path = self._resolve_destination(output_path, probe.filename)
+                if (
+                    probe.content_disposition_filename
+                    and is_generic_filename(dest_path.name, probe.content_disposition_filename)
+                ):
+                    dest_path = resolve_duplicate_path(
+                        dest_path.with_name(probe.content_disposition_filename)
+                    )
                 part_path = dest_path.with_name(f"{dest_path.name}.part")
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1054,6 +1185,14 @@ class DownloadEngine:
         global_limiter: BandwidthLimiter | None = None,
         download_limiter: BandwidthLimiter | None = None,
         headers: dict[str, str] | None = None,
+        url_override: str | None = None,
+        dest_path_override: str | Path | None = None,
+        part_path_override: str | Path | None = None,
+        connections_override: int | None = None,
+        allow_url_refresh: bool = False,
+        expected_total_size: int | None = None,
+        manage_download_status: bool = True,
+        on_filename_resolved: Callable[[str], tuple[Path, Path] | None] | None = None,
     ) -> DownloadResult:
         eff_global = global_limiter if global_limiter is not None else self.global_limiter
         with self._acquire_store() as store:
@@ -1066,18 +1205,33 @@ class DownloadEngine:
 
             if headers is not None:
                 effective_headers = _clean_request_headers(headers)
-                store.update_download(
-                    download_id,
-                    headers_json=serialize_headers(effective_headers),
-                )
+                if manage_download_status:
+                    store.update_download(
+                        download_id,
+                        headers_json=serialize_headers(effective_headers),
+                    )
             else:
                 effective_headers = _clean_request_headers(record.headers)
 
-            dest_path = Path(record.dest_path)
-            part_path = Path(record.temp_path)
+            effective_url = url_override if url_override is not None else record.url
+            dest_path = (
+                Path(dest_path_override)
+                if dest_path_override is not None
+                else Path(record.dest_path)
+            )
+            part_path = (
+                Path(part_path_override)
+                if part_path_override is not None
+                else Path(record.temp_path)
+            )
+            effective_connections = (
+                max(1, int(connections_override))
+                if connections_override is not None
+                else self.connections
+            )
             dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-            if record.status == "completed" and dest_path.exists():
+            if manage_download_status and record.status == "completed" and dest_path.exists():
                 size = dest_path.stat().st_size
                 return DownloadResult(
                     output_path=dest_path,
@@ -1086,7 +1240,7 @@ class DownloadEngine:
                     connections_used=0,
                     segmented=False,
                     probe=ProbeResult(
-                        url=record.url,
+                        url=effective_url,
                         total_size=record.total_size,
                         filename=dest_path.name,
                         accepts_ranges=False,
@@ -1100,10 +1254,40 @@ class DownloadEngine:
                 )
 
             async with self._build_client(headers=effective_headers) as client:
-                probe = await probe_url(record.url, client=client, headers=effective_headers)
+                probe = await probe_url(effective_url, client=client, headers=effective_headers)
+                if manage_download_status and on_filename_resolved is not None:
+                    candidate = probe.content_disposition_filename or probe.filename
+                    if candidate and is_generic_filename(dest_path.name, candidate):
+                        resolved = on_filename_resolved(candidate)
+                        if resolved is not None:
+                            new_dest, new_part = resolved
+                            if part_path != new_part and part_path.exists() and not new_part.exists():
+                                _safe_replace(part_path, new_part)
+                            dest_path = new_dest
+                            part_path = new_part
+                            dest_path.parent.mkdir(parents=True, exist_ok=True)
                 saved_segments = store.get_segments(download_id)
 
-                remote_changed = _remote_file_changed(record, probe)
+                if allow_url_refresh and not manage_download_status:
+                    remote_changed = (
+                        expected_total_size is not None
+                        and probe.total_size != expected_total_size
+                    )
+                    if (
+                        not remote_changed
+                        and saved_segments
+                        and probe.total_size is not None
+                        and (max(seg.end_byte for seg in saved_segments) + 1 != probe.total_size)
+                    ):
+                        remote_changed = True
+                else:
+                    remote_changed = _remote_file_changed(
+                        record,
+                        probe,
+                        allow_url_refresh=allow_url_refresh,
+                        expected_total_size=expected_total_size,
+                    )
+
                 can_resume_segmented = (
                     not remote_changed
                     and probe.accepts_ranges
@@ -1112,11 +1296,21 @@ class DownloadEngine:
                     and part_path.exists()
                     and part_path.stat().st_size == probe.total_size
                     and bool(saved_segments)
+                    and (max(seg.end_byte for seg in saved_segments) + 1 == probe.total_size)
                 )
 
                 if can_resume_segmented:
                     assert probe.total_size is not None
-                    store.update_download(download_id, status="downloading")
+                    if manage_download_status:
+                        if allow_url_refresh:
+                            store.update_download(
+                                download_id,
+                                status="downloading",
+                                etag=probe.etag,
+                                last_modified=probe.last_modified,
+                            )
+                        else:
+                            store.update_download(download_id, status="downloading")
                     all_segments = [
                         _LiveSegment(
                             segment_id=seg.id,
@@ -1145,6 +1339,9 @@ class DownloadEngine:
                         restarted=False,
                         global_limiter=eff_global,
                         download_limiter=download_limiter,
+                        max_connections=effective_connections,
+                        manage_download_status=manage_download_status,
+                        on_filename_resolved=on_filename_resolved,
                     )
                     if not fallback and result is not None:
                         return result
@@ -1162,17 +1359,20 @@ class DownloadEngine:
                         restarted=True,
                         global_limiter=eff_global,
                         download_limiter=download_limiter,
+                        manage_download_status=manage_download_status,
+                        on_filename_resolved=on_filename_resolved,
                     )
 
                 # Remote file changed, .part missing/corrupt, or non-range server: restart cleanly.
                 is_restart = record.status != "queued"
-                store.update_download(
-                    download_id,
-                    total_size=probe.total_size,
-                    etag=probe.etag,
-                    last_modified=probe.last_modified,
-                    status="downloading",
-                )
+                if manage_download_status:
+                    store.update_download(
+                        download_id,
+                        total_size=probe.total_size,
+                        etag=probe.etag,
+                        last_modified=probe.last_modified,
+                        status="downloading",
+                    )
 
                 use_segmented = (
                     probe.accepts_ranges
@@ -1185,7 +1385,7 @@ class DownloadEngine:
                     with open(part_path, "wb") as handle:
                         handle.truncate(probe.total_size)
 
-                    ranges = self._compute_ranges(probe.total_size, self.connections)
+                    ranges = self._compute_ranges(probe.total_size, effective_connections)
                     saved = store.replace_segments(
                         download_id,
                         ranges,
@@ -1215,6 +1415,9 @@ class DownloadEngine:
                         restarted=is_restart,
                         global_limiter=eff_global,
                         download_limiter=download_limiter,
+                        max_connections=effective_connections,
+                        manage_download_status=manage_download_status,
+                        on_filename_resolved=on_filename_resolved,
                     )
                     if not fallback and result is not None:
                         return result
@@ -1235,4 +1438,6 @@ class DownloadEngine:
                     restarted=is_restart,
                     global_limiter=eff_global,
                     download_limiter=download_limiter,
+                    manage_download_status=manage_download_status,
+                    on_filename_resolved=on_filename_resolved,
                 )

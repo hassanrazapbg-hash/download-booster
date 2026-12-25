@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import media_engine
 from ..settings import AppSettings, generate_bridge_token
 from ..updater import UpdateInfo, download_and_verify_update
 from ..version import APP_NAME, APP_VERSION
@@ -184,14 +186,23 @@ class _CrispSpinBox(QSpinBox):
 class AddUrlDialog(QDialog):
     """Dialog for adding a new download URL to the queue."""
 
+    _media_probe_succeeded = Signal(str, dict)
+    _media_probe_failed = Signal(str, str)
+
     def __init__(
         self,
         default_dir: str,
         parent: QWidget | None = None,
+        *,
+        probe_media_fn: Callable[[str], Any] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._probe_media_fn = probe_media_fn
+        self._probed_url: str | None = None
+        self._probed_title: str = ""
+
         self.setWindowTitle("Add Download URL")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
         self.setModal(True)
 
         layout = QVBoxLayout(self)
@@ -202,10 +213,29 @@ class AddUrlDialog(QDialog):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         form.setSpacing(8)
 
+        url_row = QHBoxLayout()
+        url_row.setContentsMargins(0, 0, 0, 0)
+        url_row.setSpacing(6)
         self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("https://example.com/file.zip")
+        self.url_edit.setPlaceholderText("https://example.com/file.zip or video URL")
         self.url_edit.setClearButtonEnabled(True)
-        form.addRow("URL:", self.url_edit)
+        self.fetch_qualities_button = QPushButton("Fetch Video Qualities")
+        self.fetch_qualities_button.clicked.connect(self._on_fetch_qualities)
+        url_row.addWidget(self.url_edit, 1)
+        url_row.addWidget(self.fetch_qualities_button)
+        form.addRow("URL:", url_row)
+
+        self.media_status_label = QLabel("")
+        self.media_status_label.setWordWrap(True)
+        self.media_status_label.setStyleSheet("color: #475569; font-size: 11px;")
+        self.media_status_label.hide()
+        form.addRow("", self.media_status_label)
+
+        self.quality_label_widget = QLabel("Video Quality:")
+        self.quality_combo = QComboBox()
+        self.quality_label_widget.hide()
+        self.quality_combo.hide()
+        form.addRow(self.quality_label_widget, self.quality_combo)
 
         self.filename_edit = QLineEdit()
         self.filename_edit.setPlaceholderText("Optional (auto-detected from URL/headers)")
@@ -255,7 +285,124 @@ class AddUrlDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+        self._media_probe_succeeded.connect(self._on_media_probe_succeeded)
+        self._media_probe_failed.connect(self._on_media_probe_failed)
+        self.url_edit.textChanged.connect(self._on_url_changed)
         self.url_edit.setFocus()
+
+    def _is_valid_http_url(self, url: str) -> bool:
+        parsed = urlparse(url)
+        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+    def _on_url_changed(self, text: str) -> None:
+        cleaned = text.strip()
+        if self._probed_url is not None and cleaned != self._probed_url:
+            self._probed_url = None
+            self._probed_title = ""
+            self.quality_combo.clear()
+            self.quality_label_widget.hide()
+            self.quality_combo.hide()
+            self.media_status_label.clear()
+            self.media_status_label.hide()
+
+    def _on_fetch_qualities(self) -> None:
+        url = self.url_edit.text().strip()
+        if not self._is_valid_http_url(url):
+            self.error_label.setText("Enter a valid http:// or https:// download URL.")
+            self.error_label.show()
+            self.url_edit.setFocus()
+            return
+
+        self.error_label.hide()
+        self.fetch_qualities_button.setEnabled(False)
+        self.fetch_qualities_button.setText("Fetching...")
+        self.media_status_label.setStyleSheet("color: #475569; font-size: 11px;")
+        self.media_status_label.setText("Fetching video qualities...")
+        self.media_status_label.show()
+
+        def _worker() -> None:
+            try:
+                if self._probe_media_fn is not None:
+                    res = self._probe_media_fn(url)
+                    if hasattr(res, "result") and callable(res.result):
+                        res = res.result(timeout=25.0)
+                else:
+                    res = media_engine.probe_media(url)
+                if not isinstance(res, dict):
+                    raise RuntimeError("Invalid media probe response.")
+                self._media_probe_succeeded.emit(url, res)
+            except Exception as exc:
+                self._media_probe_failed.emit(url, str(exc) or "Failed to fetch qualities.")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def populate_media_formats(self, result: dict[str, Any]) -> int:
+        self.quality_combo.clear()
+        title = str(result.get("title") or "").strip()
+        self._probed_title = title
+        formats = result.get("formats") or []
+        added = 0
+        for fmt in formats:
+            if not isinstance(fmt, dict):
+                continue
+            selector = str(fmt.get("format_selector") or "").strip()
+            if not selector:
+                continue
+            mode = str(fmt.get("mode") or "video").strip().lower()
+            label = str(fmt.get("label") or ("Audio Only (MP3)" if mode == "audio" else "Best Video")).strip()
+            size_val = fmt.get("filesize_approx")
+            if isinstance(size_val, (int, float)) and size_val > 0:
+                display = f"{label} (~{format_bytes(int(size_val))})"
+            else:
+                display = label
+            item_data = {
+                "format_selector": selector,
+                "mode": mode,
+                "quality_label": label,
+                "title": title,
+                "ext": str(fmt.get("ext") or ""),
+                "filesize_approx": size_val,
+            }
+            self.quality_combo.addItem(display, item_data)
+            added += 1
+        return added
+
+    def _on_media_probe_succeeded(self, url: str, result: dict[str, Any]) -> None:
+        self.fetch_qualities_button.setEnabled(True)
+        self.fetch_qualities_button.setText("Fetch Video Qualities")
+        if url != self.url_edit.text().strip():
+            return
+
+        count = self.populate_media_formats(result)
+        if count > 0:
+            self._probed_url = url
+            self.quality_label_widget.show()
+            self.quality_combo.show()
+            title = self._probed_title or "Media detected"
+            self.media_status_label.setStyleSheet("color: #15803D; font-size: 11px; font-weight: 500;")
+            self.media_status_label.setText(
+                f"{title} ({count} quality option{'s' if count != 1 else ''})"
+            )
+            self.media_status_label.show()
+        else:
+            self._probed_url = None
+            self.quality_label_widget.hide()
+            self.quality_combo.hide()
+            self.media_status_label.setStyleSheet("color: #B91C1C; font-size: 11px; font-weight: 500;")
+            self.media_status_label.setText("No downloadable video qualities found.")
+            self.media_status_label.show()
+
+    def _on_media_probe_failed(self, url: str, message: str) -> None:
+        self.fetch_qualities_button.setEnabled(True)
+        self.fetch_qualities_button.setText("Fetch Video Qualities")
+        if url != self.url_edit.text().strip():
+            return
+        self._probed_url = None
+        self.quality_label_widget.hide()
+        self.quality_combo.hide()
+        self.media_status_label.setStyleSheet("color: #B91C1C; font-size: 11px; font-weight: 500;")
+        self.media_status_label.setText(message)
+        self.media_status_label.show()
 
     def _choose_folder(self) -> None:
         current = self.folder_edit.text().strip()
@@ -266,8 +413,7 @@ class AddUrlDialog(QDialog):
 
     def _validate_and_accept(self) -> None:
         url = self.url_edit.text().strip()
-        parsed = urlparse(url)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        if not self._is_valid_http_url(url):
             self.error_label.setText("Enter a valid http:// or https:// download URL.")
             self.error_label.show()
             self.url_edit.setFocus()
@@ -278,13 +424,24 @@ class AddUrlDialog(QDialog):
     def get_values(self) -> dict[str, Any]:
         filename = self.filename_edit.text().strip() or None
         folder = self.folder_edit.text().strip() or None
-        return {
+        values: dict[str, Any] = {
             "url": self.url_edit.text().strip(),
             "filename": filename,
             "folder": folder,
             "priority": int(self.priority_combo.currentData()),
             "start_now": self.start_now_checkbox.isChecked(),
         }
+        if not self.quality_combo.isHidden():
+            data = self.quality_combo.currentData()
+            if isinstance(data, dict) and data.get("format_selector"):
+                chosen_title = Path(filename).stem if filename else str(data.get("title") or "")
+                values["media"] = {
+                    "format_selector": str(data["format_selector"]),
+                    "mode": str(data.get("mode") or "video"),
+                    "quality_label": str(data.get("quality_label") or ""),
+                    "title": chosen_title,
+                }
+        return values
 
 
 class _SegmentRowWidget(QWidget):
@@ -349,6 +506,50 @@ class _SegmentRowWidget(QWidget):
         self.status_label.setText(f"{segment.percent:5.1f}%  {segment.status.capitalize()}")
 
 
+def _parse_media_options(raw_json: str | None) -> dict[str, Any] | None:
+    if not raw_json or not isinstance(raw_json, str):
+        return None
+    try:
+        data = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not data.get("is_media"):
+        return None
+    return data
+
+
+def _describe_media_stage(
+    opts: dict[str, Any],
+    snapshot_status: str,
+    segment_count: int = 0,
+) -> tuple[str, str]:
+    stage = str(opts.get("stage") or snapshot_status or "").strip().lower()
+    mode = str(opts.get("mode") or "video").strip().lower()
+    role = str(opts.get("active_stream_role") or ("audio" if mode == "audio" else "video")).strip().lower()
+
+    if stage == "resolving":
+        return "Resolving streams...", "Resolving media stream URLs..."
+    if stage == "downloading":
+        conns = segment_count if segment_count > 0 else (8 if role == "audio" else 16)
+        noun = "connection" if conns == 1 else "connections"
+        return f"Downloading {role} ({conns} {noun})", f"Downloading {role} stream..."
+    if stage == "merging":
+        return "Merging with FFmpeg...", "Merging streams with FFmpeg..."
+    if stage == "fallback":
+        return (
+            "Downloading stream (HLS/m3u8 fallback)...",
+            "Downloading via HLS/m3u8 fallback (no byte-range segments).",
+        )
+    if stage == "paused":
+        return "Paused", "Media download paused."
+    if stage == "completed":
+        return "Completed", "Media download completed."
+    if stage == "failed":
+        return "Failed", "Media download failed."
+    label = snapshot_status.capitalize() if snapshot_status else "Queued"
+    return label, "Waiting to start media download..."
+
+
 class DetailsDialog(QDialog):
     """Live download inspector with overall and per-segment progress bars."""
 
@@ -363,6 +564,7 @@ class DetailsDialog(QDialog):
         self.download_id = snapshot.id
         self._snapshot = snapshot
         self._segment_widgets: list[_SegmentRowWidget] = []
+        self._current_segments: list[SegmentSnapshot] = []
         self._signals_connected = False
 
         self.setWindowTitle(f"Download Details — {snapshot.filename}")
@@ -416,6 +618,15 @@ class DetailsDialog(QDialog):
         self.info_form.addRow("URL:", self.url_label)
         self.info_form.addRow("Save To:", self.dest_label)
         self.info_form.addRow("Metrics:", metrics_row)
+
+        self.media_label = QLabel("")
+        self.media_label.setWordWrap(True)
+        self.media_label.setStyleSheet("color: #1D4ED8; font-weight: 500;")
+        self.media_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.info_form.addRow("Media:", self.media_label)
+        self.info_form.setRowVisible(self.media_label, False)
 
         self.overall_progress = QProgressBar()
         self.overall_progress.setRange(0, 1000)
@@ -501,6 +712,25 @@ class DetailsDialog(QDialog):
                 pass
         self._signals_connected = False
 
+    def _update_media_display(self) -> None:
+        opts = _parse_media_options(getattr(self._snapshot, "media_options_json", None))
+        if opts is None:
+            self.info_form.setRowVisible(self.media_label, False)
+            self.empty_segments_label.setText("No segment data recorded yet.")
+            return
+        quality = str(opts.get("quality_label") or "").strip()
+        mode = str(opts.get("mode") or "video").strip().lower()
+        mode_label = "Audio" if mode == "audio" else "Video"
+        stage_text, empty_text = _describe_media_stage(
+            opts,
+            self._snapshot.status,
+            len(self._current_segments),
+        )
+        parts = [p for p in (quality, mode_label, stage_text) if p]
+        self.media_label.setText(" • ".join(parts))
+        self.info_form.setRowVisible(self.media_label, True)
+        self.empty_segments_label.setText(empty_text)
+
     def apply_snapshot(self, snapshot: DownloadSnapshot) -> None:
         self._snapshot = snapshot
         self.setWindowTitle(f"Download Details — {snapshot.filename}")
@@ -552,7 +782,11 @@ class DetailsDialog(QDialog):
             self.toggle_button.setText("Completed")
             self.toggle_button.setEnabled(False)
 
+        self._update_media_display()
+
     def apply_segments(self, segments: list[SegmentSnapshot]) -> None:
+        self._current_segments = list(segments)
+        self._update_media_display()
         if not segments:
             self.empty_segments_label.show()
             for widget in self._segment_widgets:
@@ -629,6 +863,9 @@ class DetailsDialog(QDialog):
     def closeEvent(self, event: Any) -> None:
         self._disconnect_signals()
         super().closeEvent(event)
+
+
+DownloadDetailsDialog = DetailsDialog
 
 
 class UpdateDialog(QDialog):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +26,8 @@ SHA256SUMS_PATH = DIST_ROOT / "SHA256SUMS.txt"
 EXTENSION_ZIP_FILES: tuple[str, ...] = (
     "manifest.json",
     "background.js",
+    "content.js",
+    "content.css",
     "popup.html",
     "popup.js",
     "icons/icon16.png",
@@ -32,6 +35,20 @@ EXTENSION_ZIP_FILES: tuple[str, ...] = (
     "icons/icon48.png",
     "icons/icon128.png",
 )
+
+
+def bundle_ffmpeg(dest_dir: Path = DIST_DIR) -> Path:
+    """Copy portable ffmpeg.exe from imageio-ffmpeg alongside DownloadBooster.exe."""
+    import imageio_ffmpeg
+
+    src_ffmpeg = Path(imageio_ffmpeg.get_ffmpeg_exe())
+    if not src_ffmpeg.is_file():
+        raise FileNotFoundError(f"Portable ffmpeg binary not found: {src_ffmpeg}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst_ffmpeg = dest_dir / "ffmpeg.exe"
+    shutil.copy2(src_ffmpeg, dst_ffmpeg)
+    print(f"Copied portable ffmpeg -> {dst_ffmpeg} ({dst_ffmpeg.stat().st_size} bytes)")
+    return dst_ffmpeg
 
 
 def build_exe(*, create_shortcuts: bool = False) -> Path:
@@ -55,6 +72,15 @@ def build_exe(*, create_shortcuts: bool = False) -> Path:
         str(ICON_PATH),
         "--add-data",
         f"{ICON_PATH}{os.pathsep}assets",
+        "--collect-submodules",
+        "yt_dlp",
+        *(
+            ["--collect-all", "yt_dlp_ejs"]
+            if importlib.util.find_spec("yt_dlp_ejs") is not None
+            else []
+        ),
+        "--exclude-module",
+        "imageio_ffmpeg",
         "--paths",
         str(PROJECT_ROOT),
         str(ENTRYPOINT),
@@ -63,6 +89,8 @@ def build_exe(*, create_shortcuts: bool = False) -> Path:
 
     if not EXE_PATH.is_file():
         raise FileNotFoundError(f"Expected executable not found after build: {EXE_PATH}")
+
+    bundle_ffmpeg(DIST_DIR)
 
     if EXTENSION_SRC.is_dir():
         extension_dst = DIST_DIR / "extension"

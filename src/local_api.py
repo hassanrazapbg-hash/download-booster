@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 import hmac
@@ -9,9 +10,12 @@ import threading
 from typing import Any
 from urllib.parse import urlparse, urlsplit
 
+from .media_engine import MediaError, probe_media
+
 LOCAL_API_HOST = "127.0.0.1"
 DEFAULT_LOCAL_API_PORT = 45678
 MAX_BODY_BYTES = 1024 * 1024
+_POST_ONLY_PATHS = frozenset({"/add", "/api/media/probe", "/api/media/download"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +25,32 @@ class BridgeAddRequest:
     headers: dict[str, str] | None = None
     save_dir: str | None = None
     priority: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeMediaProbeRequest:
+    url: str
+    headers: dict[str, str] | None = None
+    timeout: float = 15.0
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeMediaDownloadRequest:
+    url: str
+    format_selector: str
+    mode: str = "video"
+    quality_label: str = ""
+    title: str = ""
+    save_dir: str | None = None
+    headers: dict[str, str] | None = None
+
+
+async def _run_probe_in_thread(
+    url: str,
+    headers: dict[str, str] | None,
+    timeout: float,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(probe_media, url, headers=headers, timeout=timeout)
 
 
 class _ThreadingLocalHTTPServer(ThreadingHTTPServer):
@@ -37,6 +67,9 @@ class LocalApiServer:
         port: int = DEFAULT_LOCAL_API_PORT,
         token: str,
         on_add: Callable[[BridgeAddRequest], Any] | None = None,
+        queue_manager: Any | None = None,
+        on_media_probe: Callable[[BridgeMediaProbeRequest], Any] | None = None,
+        on_media_download: Callable[[BridgeMediaDownloadRequest], Any] | None = None,
     ) -> None:
         self._port = int(port)
         if not (0 <= self._port <= 65535):
@@ -44,6 +77,9 @@ class LocalApiServer:
         self._token = str(token or "").strip()
         self._token_lock = threading.Lock()
         self._on_add = on_add
+        self._queue_manager = queue_manager
+        self._on_media_probe = on_media_probe
+        self._on_media_download = on_media_download
 
         self._server: _ThreadingLocalHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -95,13 +131,44 @@ class LocalApiServer:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                if status_code in {401, 405, 413}:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(body)
 
+            def _drain_request_body(self) -> bool:
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    return True
+                try:
+                    length = int(raw_len.strip())
+                except ValueError:
+                    return False
+                if length < 0 or length > MAX_BODY_BYTES:
+                    return False
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        return False
+                    remaining -= len(chunk)
+                return True
+
             def _authenticate(self) -> bool:
-                provided = self.headers.get("X-Auth-Token")
+                auth_header = self.headers.get("Authorization")
+                if auth_header is not None:
+                    parts = auth_header.strip().split(None, 1)
+                    if len(parts) != 2 or parts[0].lower() != "bearer":
+                        self._drain_request_body()
+                        self._send_json(401, {"error": "Unauthorized"})
+                        return False
+                    provided: str | None = parts[1].strip()
+                else:
+                    provided = self.headers.get("X-Auth-Token")
                 if not bridge._verify_token(provided):
+                    self._drain_request_body()
                     self._send_json(401, {"error": "Unauthorized"})
                     return False
                 return True
@@ -139,7 +206,7 @@ class LocalApiServer:
                 return parsed
 
             @staticmethod
-            def _parse_add_request(data: dict[str, Any]) -> BridgeAddRequest:
+            def _parse_url(data: dict[str, Any]) -> str:
                 raw_url = data.get("url")
                 if not isinstance(raw_url, str) or not raw_url.strip():
                     raise ValueError("url must be a non-empty HTTP/HTTPS URL")
@@ -147,6 +214,26 @@ class LocalApiServer:
                 parsed = urlparse(url)
                 if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
                     raise ValueError("url must use http:// or https:// scheme")
+                return url
+
+            @staticmethod
+            def _parse_headers(raw_headers: Any) -> dict[str, str] | None:
+                if raw_headers is None:
+                    return None
+                if not isinstance(raw_headers, dict):
+                    raise ValueError("headers must be an object mapping strings to strings")
+                cleaned: dict[str, str] = {}
+                for k, v in raw_headers.items():
+                    if not isinstance(k, str) or not isinstance(v, str):
+                        raise ValueError("headers keys and values must be strings")
+                    key = k.strip()
+                    if key:
+                        cleaned[key] = v
+                return cleaned or None
+
+            @classmethod
+            def _parse_add_request(cls, data: dict[str, Any]) -> BridgeAddRequest:
+                url = cls._parse_url(data)
 
                 raw_filename = data.get("filename")
                 if raw_filename is not None and not isinstance(raw_filename, str):
@@ -166,19 +253,7 @@ class LocalApiServer:
                 else:
                     priority = raw_priority
 
-                raw_headers = data.get("headers")
-                headers: dict[str, str] | None = None
-                if raw_headers is not None:
-                    if not isinstance(raw_headers, dict):
-                        raise ValueError("headers must be an object mapping strings to strings")
-                    cleaned: dict[str, str] = {}
-                    for k, v in raw_headers.items():
-                        if not isinstance(k, str) or not isinstance(v, str):
-                            raise ValueError("headers keys and values must be strings")
-                        key = k.strip()
-                        if key:
-                            cleaned[key] = v
-                    headers = cleaned or None
+                headers = cls._parse_headers(data.get("headers"))
 
                 return BridgeAddRequest(
                     url=url,
@@ -188,6 +263,77 @@ class LocalApiServer:
                     priority=priority,
                 )
 
+            @classmethod
+            def _parse_media_probe_request(cls, data: dict[str, Any]) -> BridgeMediaProbeRequest:
+                url = cls._parse_url(data)
+                headers = cls._parse_headers(data.get("headers"))
+
+                raw_timeout = data.get("timeout", 15.0)
+                if raw_timeout is None:
+                    timeout = 15.0
+                elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                    raise ValueError("timeout must be a positive number")
+                else:
+                    timeout = float(raw_timeout)
+                    if timeout <= 0:
+                        raise ValueError("timeout must be a positive number")
+
+                return BridgeMediaProbeRequest(url=url, headers=headers, timeout=timeout)
+
+            @classmethod
+            def _parse_media_download_request(
+                cls, data: dict[str, Any]
+            ) -> BridgeMediaDownloadRequest:
+                url = cls._parse_url(data)
+
+                raw_selector = data.get("format_selector")
+                if not isinstance(raw_selector, str) or not raw_selector.strip():
+                    raise ValueError("format_selector must be a non-empty string")
+                format_selector = raw_selector.strip()
+
+                raw_mode = data.get("mode", "video")
+                if raw_mode is None:
+                    mode = "video"
+                elif not isinstance(raw_mode, str):
+                    raise ValueError("mode must be 'video' or 'audio'")
+                else:
+                    mode = raw_mode.strip().lower() or "video"
+                if mode not in {"video", "audio"}:
+                    raise ValueError("mode must be 'video' or 'audio'")
+
+                raw_quality = data.get("quality_label", "")
+                if raw_quality is None:
+                    quality_label = ""
+                elif not isinstance(raw_quality, str):
+                    raise ValueError("quality_label must be a string")
+                else:
+                    quality_label = raw_quality.strip()
+
+                raw_title = data.get("title", "")
+                if raw_title is None:
+                    title = ""
+                elif not isinstance(raw_title, str):
+                    raise ValueError("title must be a string")
+                else:
+                    title = raw_title.strip()
+
+                raw_save_dir = data.get("save_dir")
+                if raw_save_dir is not None and not isinstance(raw_save_dir, str):
+                    raise ValueError("save_dir must be a string")
+                save_dir = raw_save_dir.strip() or None if raw_save_dir is not None else None
+
+                headers = cls._parse_headers(data.get("headers"))
+
+                return BridgeMediaDownloadRequest(
+                    url=url,
+                    format_selector=format_selector,
+                    mode=mode,
+                    quality_label=quality_label,
+                    title=title,
+                    save_dir=save_dir,
+                    headers=headers,
+                )
+
             def do_GET(self) -> None:  # noqa: N802
                 if not self._authenticate():
                     return
@@ -195,10 +341,84 @@ class LocalApiServer:
                 if path == "/health":
                     self._send_json(200, {"status": "ok", "app": "Download Booster"})
                     return
-                if path == "/add":
+                if path in _POST_ONLY_PATHS:
                     self._send_json(405, {"error": "Method not allowed"})
                     return
                 self._send_json(404, {"error": "Not found"})
+
+            def _handle_media_probe(self) -> None:
+                payload = self._read_json_body()
+                if payload is None:
+                    return
+                try:
+                    req = self._parse_media_probe_request(payload)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                try:
+                    if bridge._on_media_probe is not None:
+                        result = bridge._on_media_probe(req)
+                    else:
+                        result = asyncio.run(
+                            _run_probe_in_thread(req.url, req.headers, req.timeout)
+                        )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except MediaError as exc:
+                    self._send_json(502, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(502, {"ok": False, "error": str(exc)})
+                    return
+
+                response: dict[str, Any] = {"ok": True}
+                if isinstance(result, dict):
+                    response.update(result)
+                    response["ok"] = True
+                self._send_json(200, response)
+
+            def _handle_media_download(self) -> None:
+                payload = self._read_json_body()
+                if payload is None:
+                    return
+                try:
+                    req = self._parse_media_download_request(payload)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                try:
+                    if bridge._on_media_download is not None:
+                        result = bridge._on_media_download(req)
+                    elif bridge._queue_manager is not None:
+                        result = bridge._queue_manager.enqueue_media(
+                            req.url,
+                            req.format_selector,
+                            mode=req.mode,
+                            quality_label=req.quality_label,
+                            title=req.title,
+                            save_dir=req.save_dir,
+                            headers=req.headers,
+                        )
+                    else:
+                        self._send_json(
+                            503,
+                            {"ok": False, "error": "Media download handler is not configured"},
+                        )
+                        return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+
+                download_id = (
+                    result if isinstance(result, str) else getattr(result, "id", str(result))
+                )
+                self._send_json(202, {"ok": True, "download_id": download_id})
 
             def do_POST(self) -> None:  # noqa: N802
                 if not self._authenticate():
@@ -206,6 +426,12 @@ class LocalApiServer:
                 path = self._normalized_path()
                 if path == "/health":
                     self._send_json(405, {"error": "Method not allowed"})
+                    return
+                if path == "/api/media/probe":
+                    self._handle_media_probe()
+                    return
+                if path == "/api/media/download":
+                    self._handle_media_download()
                     return
                 if path != "/add":
                     self._send_json(404, {"error": "Not found"})
@@ -242,7 +468,7 @@ class LocalApiServer:
                 if not self._authenticate():
                     return
                 path = self._normalized_path()
-                if path in {"/health", "/add"}:
+                if path == "/health" or path in _POST_ONLY_PATHS:
                     self._send_json(405, {"error": "Method not allowed"})
                     return
                 self._send_json(404, {"error": "Not found"})
