@@ -11,7 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 APP_ICO_PATH = PROJECT_ROOT / "assets" / "icon.ico"
 EXTENSION_ICONS_DIR = PROJECT_ROOT / "extension" / "icons"
 ICO_SIZES: tuple[int, ...] = (16, 32, 48, 256)
-EXTENSION_PNG_SIZES: tuple[int, ...] = (16, 48, 128)
+EXTENSION_PNG_SIZES: tuple[int, ...] = (16, 32, 48, 128)
 
 
 def render_icon_image(size: int) -> QImage:

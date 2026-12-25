@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import ctypes
 import hashlib
 from pathlib import Path
 import re
@@ -212,7 +213,7 @@ def download_and_verify_update(
     progress_callback: Callable[[int, int | None], None] | None = None,
     status_callback: Callable[[str], None] | None = None,
     expected_sha256: str | None = None,
-    require_checksum: bool = False,
+    require_checksum: bool = True,
     timeout: float = DOWNLOAD_TIMEOUT,
     client: httpx.Client | None = None,
 ) -> Path:
@@ -323,7 +324,6 @@ def build_silent_install_command(
             path_str,
             "/SILENT",
             "/CLOSEAPPLICATIONS",
-            "/RESTARTAPPLICATIONS",
         ]
     if kind == "nsis":
         return [path_str, "/S"]
@@ -333,23 +333,39 @@ def build_silent_install_command(
 def launch_installer(
     installer_path: str | Path,
     installer_type: str = "inno",
-) -> subprocess.Popen[Any]:
+    *,
+    shell_execute: Callable[[Any, str, str, str, str, int], int] | None = None,
+    platform: str | None = None,
+) -> subprocess.Popen[Any] | int:
     """Launch the downloaded installer as a detached process so the app can exit."""
     path = Path(installer_path)
     if not path.is_file():
         raise FileNotFoundError(f"Installer file not found: {path}")
 
     cmd = build_silent_install_command(path, installer_type=installer_type)
-    popen_kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    if sys.platform == "win32":
-        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        popen_kwargs["creationflags"] = detached | new_group
-        popen_kwargs["close_fds"] = True
-    else:
-        popen_kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **popen_kwargs)
+    target_platform = sys.platform if platform is None else platform
+    if target_platform == "win32":
+        params = subprocess.list2cmdline(cmd[1:])
+        exec_fn = (
+            shell_execute
+            if shell_execute is not None
+            else ctypes.windll.shell32.ShellExecuteW
+        )
+        result = int(exec_fn(None, "runas", str(path), params, str(path.parent), 1))
+        if result <= 32:
+            if result in (5, 1223):
+                raise RuntimeError(
+                    f"UAC elevation was cancelled or access was denied (ShellExecuteW code {result})."
+                )
+            raise RuntimeError(
+                f"Failed to launch elevated installer (ShellExecuteW code {result})."
+            )
+        return result
+
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )

@@ -1278,7 +1278,7 @@ class MainWindow(QMainWindow):
         ):
             try:
                 launch_installer(dialog.downloaded_installer_path, installer_type="inno")
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 QMessageBox.warning(
                     self,
                     "Update Error",

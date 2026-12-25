@@ -396,7 +396,9 @@ def test_mv3_extension_manifest_and_assets() -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
     assert {"downloads", "cookies", "storage"}.issubset(set(manifest["permissions"]))
-    assert {"http://127.0.0.1/*", "<all_urls>"}.issubset(set(manifest["host_permissions"]))
+    assert manifest["host_permissions"] == ["http://*/*", "https://*/*"]
+    assert "<all_urls>" not in manifest["host_permissions"]
+    assert manifest["homepage_url"] == "https://github.com/hassanrazapbg-hash/download-booster"
 
     service_worker = manifest["background"]["service_worker"]
     popup_html = manifest["action"]["default_popup"]

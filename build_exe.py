@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import zipfile
 
 from src.updater import compute_sha256
 from src.version import APP_VERSION
@@ -21,6 +22,16 @@ DIST_DIR = DIST_ROOT / APP_NAME
 EXE_PATH = DIST_DIR / f"{APP_NAME}.exe"
 ISS_SCRIPT = PROJECT_ROOT / "installer" / "download_booster.iss"
 SHA256SUMS_PATH = DIST_ROOT / "SHA256SUMS.txt"
+EXTENSION_ZIP_FILES: tuple[str, ...] = (
+    "manifest.json",
+    "background.js",
+    "popup.html",
+    "popup.js",
+    "icons/icon16.png",
+    "icons/icon32.png",
+    "icons/icon48.png",
+    "icons/icon128.png",
+)
 
 
 def build_exe(*, create_shortcuts: bool = False) -> Path:
@@ -99,6 +110,24 @@ def find_iscc() -> Path | None:
     return None
 
 
+def build_extension_zip(version: str = APP_VERSION) -> Path:
+    """Create a clean Chrome Web Store zip with manifest.json at the archive root."""
+    if not EXTENSION_SRC.is_dir():
+        raise FileNotFoundError(f"Missing extension directory: {EXTENSION_SRC}")
+
+    DIST_ROOT.mkdir(parents=True, exist_ok=True)
+    zip_path = DIST_ROOT / f"{APP_NAME}-Extension-v{version}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel_path in EXTENSION_ZIP_FILES:
+            src_file = EXTENSION_SRC / rel_path
+            if not src_file.is_file():
+                raise FileNotFoundError(f"Missing extension asset: {src_file}")
+            zf.write(src_file, arcname=rel_path)
+
+    print(f"Built extension package {zip_path} ({zip_path.stat().st_size} bytes)")
+    return zip_path
+
+
 def write_sha256sums(files: list[Path], output_path: Path = SHA256SUMS_PATH) -> Path:
     """Write standard SHA256SUMS.txt entries for the given files."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     build_exe(create_shortcuts=args.shortcuts)
+    build_extension_zip(APP_VERSION)
     if args.installer:
         build_installer(APP_VERSION)
     return 0

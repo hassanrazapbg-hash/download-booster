@@ -24,6 +24,7 @@ from src.updater import (
     compute_sha256,
     download_and_verify_update,
     is_newer_version,
+    launch_installer,
     parse_release_payload,
     parse_sha256sums,
     parse_version,
@@ -314,12 +315,66 @@ def test_silent_installer_command_flags() -> None:
         str(Path("C:/temp/setup.exe")),
         "/SILENT",
         "/CLOSEAPPLICATIONS",
-        "/RESTARTAPPLICATIONS",
     ]
     nsis_cmd = build_silent_install_command("C:/temp/setup.exe", installer_type="nsis")
     assert nsis_cmd == [str(Path("C:/temp/setup.exe")), "/S"]
     with pytest.raises(ValueError):
         build_silent_install_command("C:/temp/setup.exe", installer_type="unknown")
+
+
+def test_require_checksum_default_and_launch_installer_uac(
+    mock_release_server: tuple[_MockServer, bytes, str],
+    tmp_path: Path,
+) -> None:
+    server, _installer_bytes, _installer_sha = mock_release_server
+    no_checksum_info = UpdateInfo(
+        version="1.2.0",
+        release_notes="notes",
+        installer_url=f"{server.base_url}/downloads/DownloadBooster-Setup-v1.2.0.exe",
+        installer_name="DownloadBooster-Setup-v1.2.0.exe",
+        checksums_url=None,
+    )
+    no_sum_dir = tmp_path / "update_nosum"
+    with pytest.raises(UpdateVerificationError, match="No SHA-256 checksum"):
+        download_and_verify_update(no_checksum_info, dest_dir=no_sum_dir)
+    assert not (no_sum_dir / "DownloadBooster-Setup-v1.2.0.exe").exists()
+
+    fake_installer = tmp_path / "DownloadBooster-Setup-v1.2.0.exe"
+    fake_installer.write_bytes(b"MZ-fake")
+
+    calls: list[tuple[Any, str, str, str, str, int]] = []
+
+    def ok_shell_exec(
+        hwnd: Any, op: str, file: str, params: str, directory: str, show: int
+    ) -> int:
+        calls.append((hwnd, op, file, params, directory, show))
+        return 42
+
+    rc = launch_installer(
+        fake_installer,
+        installer_type="inno",
+        shell_execute=ok_shell_exec,
+        platform="win32",
+    )
+    assert rc == 42
+    assert calls == [
+        (
+            None,
+            "runas",
+            str(fake_installer),
+            "/SILENT /CLOSEAPPLICATIONS",
+            str(fake_installer.parent),
+            1,
+        )
+    ]
+
+    with pytest.raises(RuntimeError, match="UAC elevation"):
+        launch_installer(
+            fake_installer,
+            installer_type="inno",
+            shell_execute=lambda *_args: 5,
+            platform="win32",
+        )
 
 
 def test_gui_update_controls_offscreen(tmp_path: Path) -> None:

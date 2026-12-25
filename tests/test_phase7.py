@@ -27,7 +27,7 @@ def test_icon_assets_and_manifest_valid() -> None:
     assert ico_bytes[:4] == ICO_HEADER
 
     extension_dir = PROJECT_ROOT / "extension"
-    for size in (16, 48, 128):
+    for size in (16, 32, 48, 128):
         png_path = extension_dir / "icons" / f"icon{size}.png"
         assert png_path.is_file(), f"Missing {png_path}"
         png_bytes = png_path.read_bytes()
@@ -36,11 +36,15 @@ def test_icon_assets_and_manifest_valid() -> None:
 
     manifest_path = extension_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    for key in ("16", "48", "128"):
+    for key in ("16", "32", "48", "128"):
         assert key in manifest["icons"]
-        assert key in manifest["action"]["default_icon"]
         assert (extension_dir / manifest["icons"][key]).is_file()
+    for key in ("16", "32", "48"):
+        assert key in manifest["action"]["default_icon"]
         assert (extension_dir / manifest["action"]["default_icon"][key]).is_file()
+    assert "128" not in manifest["action"]["default_icon"]
+    assert manifest["homepage_url"].startswith("https://")
+    assert (PROJECT_ROOT / "PRIVACY.md").is_file()
 
 
 def test_resolve_and_load_app_icon(monkeypatch, tmp_path: Path) -> None:
