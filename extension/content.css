@@ -293,6 +293,11 @@
   background: #15803d;
 }
 
+.db-vid-toast-show.db-vid-toast-ok {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
 .db-vid-toast-err {
   background: #b91c1c;
 }

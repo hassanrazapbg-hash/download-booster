@@ -15,7 +15,7 @@ from .media_engine import MediaError, probe_media
 LOCAL_API_HOST = "127.0.0.1"
 DEFAULT_LOCAL_API_PORT = 45678
 MAX_BODY_BYTES = 1024 * 1024
-_POST_ONLY_PATHS = frozenset({"/add", "/api/media/probe", "/api/media/download"})
+_POST_ONLY_PATHS = frozenset({"/add", "/show", "/api/media/probe", "/api/media/download"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +70,7 @@ class LocalApiServer:
         queue_manager: Any | None = None,
         on_media_probe: Callable[[BridgeMediaProbeRequest], Any] | None = None,
         on_media_download: Callable[[BridgeMediaDownloadRequest], Any] | None = None,
+        on_show: Callable[[], Any] | None = None,
     ) -> None:
         self._port = int(port)
         if not (0 <= self._port <= 65535):
@@ -80,6 +81,7 @@ class LocalApiServer:
         self._queue_manager = queue_manager
         self._on_media_probe = on_media_probe
         self._on_media_download = on_media_download
+        self._on_show = on_show
 
         self._server: _ThreadingLocalHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -426,6 +428,16 @@ class LocalApiServer:
                 path = self._normalized_path()
                 if path == "/health":
                     self._send_json(405, {"error": "Method not allowed"})
+                    return
+                if path == "/show":
+                    self._drain_request_body()
+                    if bridge._on_show is not None:
+                        try:
+                            bridge._on_show()
+                        except Exception as exc:
+                            self._send_json(500, {"ok": False, "error": str(exc)})
+                            return
+                    self._send_json(200, {"ok": True})
                     return
                 if path == "/api/media/probe":
                     self._handle_media_probe()

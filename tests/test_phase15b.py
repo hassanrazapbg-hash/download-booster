@@ -189,19 +189,22 @@ def test_dynamic_download_url_preserves_content_disposition_filename(
 
 def test_extension_phase15b_contract_and_node_check() -> None:
     manifest = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert "notifications" in manifest["permissions"]
+    assert "notifications" not in manifest["permissions"]
 
     bg = (EXT_DIR / "background.js").read_text(encoding="utf-8")
     assert "onDeterminingFilename" in bg
     assert "suggest(" in bg
     assert "Already sent to Download Booster" in bg
-    assert "chrome.notifications.create" in bg
+    assert "chrome.notifications.create" not in bg
     assert "SHOW_TOAST" in bg
+    assert "OPEN_APP" in bg
+    assert '"/show"' in bg or "/show`" in bg
     assert "setBadgeText" in bg
     assert "/add" in bg
 
     content = (EXT_DIR / "content.js").read_text(encoding="utf-8")
     assert "SHOW_TOAST" in content
+    assert "OPEN_APP" in content
     assert "ensureToast" in content
     assert "db-vid-toast" in content
 
@@ -289,3 +292,128 @@ def test_details_dialog_media_info_and_stage_fallback() -> None:
     assert dlg.media_label.isHidden()
     assert dlg.empty_segments_label.text() == "No segment data recorded yet."
     dlg.close()
+
+
+def test_tray_notifications_complete_click_and_local_api_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    import httpx
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    from src.gui.main_window import MainWindow
+    from src.settings import AppSettings, SettingsManager
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = probe_sock.getsockname()[1]
+
+    app = _get_qapp()
+    settings_path = tmp_path / "settings.json"
+    manager = SettingsManager(settings_path)
+    manager.save(
+        AppSettings(
+            download_dir=str(tmp_path / "downloads"),
+            db_path=str(tmp_path / "downloads.sqlite3"),
+            bridge_enabled=True,
+            bridge_port=free_port,
+            bridge_token="test-show-token-123",
+            minimize_to_tray=True,
+            auto_check_updates=False,
+        )
+    )
+
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
+
+    window = MainWindow(
+        settings_manager=manager,
+        enable_startup_update_check=False,
+    )
+    messages: list[tuple[str, str]] = []
+    monkeypatch.setattr(window.tray_icon, "isVisible", lambda: True)
+    monkeypatch.setattr(
+        window.tray_icon,
+        "showMessage",
+        lambda title, msg, *_args: messages.append((title, msg)),
+    )
+
+    try:
+        # Let initial async refresh_all() finish before injecting synthetic snapshots
+        window.bridge.refresh_all().result(timeout=5.0)
+        app.processEvents()
+
+        # Window hidden in tray -> adding a download shows a single start notification
+        window.hide()
+        app.processEvents()
+        snap_dl = DownloadSnapshot(
+            id="dl-notif-1",
+            url="https://example.com/archive.zip",
+            filename="archive.zip",
+            dest_path=str(tmp_path / "downloads" / "archive.zip"),
+            total_size=2048,
+            downloaded_bytes=0,
+            percent=0.0,
+            speed_bps=0.0,
+            eta_seconds=None,
+            status="downloading",
+            category="Compressed",
+            priority=0,
+            created_at="2026-12-27T10:00:00",
+            updated_at="2026-12-27T10:00:00",
+            speed_limit_bps=None,
+        )
+        window._on_download_added(snap_dl)
+        assert messages == [("Download Booster", "Download Started: archive.zip")]
+
+        # Clicking the tray notification restores the window and selects the download
+        window.select_status_filter("Completed")
+        assert window.isVisible() is False
+        window.tray_icon.messageClicked.emit()
+        app.processEvents()
+        assert window.isVisible() is True
+        selected = window._selected_snapshot()
+        assert selected is not None and selected.id == "dl-notif-1"
+
+        # Completion fires exactly one "Download Complete" notification even when visible
+        messages.clear()
+        snap_done = replace(snap_dl, status="completed", downloaded_bytes=2048, percent=100.0)
+        window._on_download_upserted(snap_done)
+        window._on_status_changed("dl-notif-1", "completed")
+        window._on_status_changed("dl-notif-1", "completed")
+        assert messages == [("Download Complete", "archive.zip has finished downloading.")]
+
+        # Clicking completion notification while hidden restores window and selects row
+        window.hide()
+        app.processEvents()
+        assert window.isVisible() is False
+        window.tray_icon.messageClicked.emit()
+        app.processEvents()
+        assert window.isVisible() is True
+        selected_done = window._selected_snapshot()
+        assert selected_done is not None and selected_done.id == "dl-notif-1"
+
+        # Local API POST /show requires auth and restores hidden window
+        port = window.bridge.local_api_port
+        assert port is not None
+        window.hide()
+        app.processEvents()
+        assert window.isVisible() is False
+
+        resp_unauth = httpx.post(f"http://127.0.0.1:{port}/show", timeout=5.0)
+        assert resp_unauth.status_code == 401
+        app.processEvents()
+        assert window.isVisible() is False
+
+        resp_ok = httpx.post(
+            f"http://127.0.0.1:{port}/show",
+            headers={"X-Auth-Token": "test-show-token-123"},
+            timeout=5.0,
+        )
+        assert resp_ok.status_code == 200
+        assert resp_ok.json() == {"ok": True}
+        app.processEvents()
+        assert window.isVisible() is True
+    finally:
+        if not window._is_shutting_down:
+            window.quit_application()

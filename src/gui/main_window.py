@@ -472,6 +472,9 @@ class DownloadTableModel(QAbstractTableModel):
         row = self._row_by_id.get(download_id)
         return self._items[row] if row is not None else None
 
+    def row_of_id(self, download_id: str) -> int | None:
+        return self._row_by_id.get(download_id)
+
     def active_count(self) -> int:
         return sum(1 for snap in self._items if snap.status == "downloading")
 
@@ -673,6 +676,8 @@ class MainWindow(QMainWindow):
         self._is_shutting_down = False
         self._quit_requested = False
         self._tray_notice_shown = False
+        self._last_notification_download_id: str | None = None
+        self._completed_notified_ids: set[str] = set()
         self._auto_start_sync = auto_start_sync or set_auto_start
         self._update_checker = update_checker
         self._update_check_in_progress = False
@@ -934,6 +939,7 @@ class MainWindow(QMainWindow):
 
         self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.messageClicked.connect(self._on_tray_message_clicked)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray_icon.show()
 
@@ -944,21 +950,129 @@ class MainWindow(QMainWindow):
         }:
             self.restore_from_tray()
 
+    def _on_tray_message_clicked(self) -> None:
+        self.restore_from_tray()
+        download_id = self._last_notification_download_id
+        if not download_id:
+            return
+        row = self.table_model.row_of_id(download_id)
+        if row is None:
+            return
+        source_idx = self.table_model.index(row, 0)
+        proxy_idx = self.proxy_model.mapFromSource(source_idx)
+        if not proxy_idx.isValid():
+            self.select_status_filter("All")
+            proxy_idx = self.proxy_model.mapFromSource(source_idx)
+        if proxy_idx.isValid():
+            self.table_view.selectRow(proxy_idx.row())
+            self.table_view.scrollTo(proxy_idx)
+
+    def _show_tray_notification(
+        self,
+        title: str,
+        message: str,
+        *,
+        download_id: str | None = None,
+        duration_ms: int = 5000,
+    ) -> bool:
+        if (
+            self._is_shutting_down
+            or not hasattr(self, "tray_icon")
+            or self.tray_icon is None
+            or not QSystemTrayIcon.isSystemTrayAvailable()
+            or not self.tray_icon.isVisible()
+        ):
+            return False
+        self._last_notification_download_id = download_id
+        self.tray_icon.showMessage(
+            title,
+            message,
+            QSystemTrayIcon.MessageIcon.Information,
+            duration_ms,
+        )
+        return True
+
+    def _bring_window_to_front_win32(self) -> None:
+        if sys.platform != "win32" or QApplication.platformName() == "offscreen":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.BringWindowToTop.argtypes = [wintypes.HWND]
+            user32.BringWindowToTop.restype = wintypes.BOOL
+            user32.GetForegroundWindow.argtypes = []
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.AttachThreadInput.argtypes = [
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.BOOL,
+            ]
+            user32.AttachThreadInput.restype = wintypes.BOOL
+            kernel32.GetCurrentThreadId.argtypes = []
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            else:
+                user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            if user32.SetForegroundWindow(hwnd):
+                return
+            fg_hwnd = user32.GetForegroundWindow()
+            if not fg_hwnd or fg_hwnd == hwnd:
+                return
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None)
+            cur_tid = kernel32.GetCurrentThreadId()
+            if fg_tid and cur_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+                try:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(fg_tid, cur_tid, False)
+        except Exception:
+            pass
+
     def restore_from_tray(self) -> None:
-        state = self.windowState() & ~Qt.WindowState.WindowMinimized
-        self.setWindowState(state | Qt.WindowState.WindowActive)
-        self.show()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            state = self.windowState() & ~Qt.WindowState.WindowMinimized
+            self.setWindowState(state | Qt.WindowState.WindowActive)
+            self.show()
         self.raise_()
         self.activateWindow()
+        self._bring_window_to_front_win32()
 
     def _connect_bridge(self) -> None:
         self.bridge.downloads_loaded.connect(self._on_downloads_loaded)
         self.bridge.download_added.connect(self._on_download_added)
         self.bridge.download_updated.connect(self._on_download_upserted)
         self.bridge.download_progress.connect(self._on_download_progress)
+        self.bridge.status_changed.connect(self._on_status_changed)
         self.bridge.download_removed.connect(self._on_download_removed)
         self.bridge.download_error.connect(self._on_download_error)
         self.bridge.stats_updated.connect(self._on_stats_updated)
+        if hasattr(self.bridge, "show_window_requested"):
+            self.bridge.show_window_requested.connect(self.restore_from_tray)
 
     def _update_item_count(self) -> None:
         visible = self.proxy_model.rowCount()
@@ -1066,21 +1180,32 @@ class MainWindow(QMainWindow):
         self._refresh_status_stats()
 
     def _on_download_added(self, snapshot: DownloadSnapshot) -> None:
+        self._completed_notified_ids.discard(snapshot.id)
         self._on_download_upserted(snapshot)
-        if (
-            not self._is_shutting_down
-            and (not self.isVisible() or self.isMinimized())
-            and hasattr(self, "tray_icon")
-            and self.tray_icon is not None
-            and QSystemTrayIcon.isSystemTrayAvailable()
-            and self.tray_icon.isVisible()
-        ):
-            self.tray_icon.showMessage(
+        if not self.isVisible() or self.isMinimized() or not self.isActiveWindow():
+            self._show_tray_notification(
                 "Download Booster",
                 f"Download Started: {snapshot.filename}",
-                QSystemTrayIcon.MessageIcon.Information,
-                3000,
+                download_id=snapshot.id,
+                duration_ms=3000,
             )
+
+    def _on_status_changed(self, download_id: str, status: str) -> None:
+        if status != "completed":
+            self._completed_notified_ids.discard(download_id)
+            return
+        if download_id in self._completed_notified_ids:
+            return
+        self._completed_notified_ids.add(download_id)
+        snap = self.table_model.snapshot_by_id(download_id)
+        name = snap.filename if snap is not None else download_id
+        self.statusBar().showMessage(f"Download complete: {name}", 5000)
+        self._show_tray_notification(
+            "Download Complete",
+            f"{name} has finished downloading.",
+            download_id=download_id,
+            duration_ms=5000,
+        )
 
     def _on_download_upserted(self, snapshot: DownloadSnapshot) -> None:
         self.table_model.upsert_download(snapshot)
@@ -1094,6 +1219,9 @@ class MainWindow(QMainWindow):
         self._refresh_status_stats()
 
     def _on_download_removed(self, download_id: str) -> None:
+        self._completed_notified_ids.discard(download_id)
+        if self._last_notification_download_id == download_id:
+            self._last_notification_download_id = None
         self.table_model.remove_download(download_id)
         dialog = self._open_details.pop(download_id, None)
         if dialog is not None:
@@ -1414,18 +1542,14 @@ class MainWindow(QMainWindow):
         ):
             event.ignore()
             self.hide()
-            if (
-                not self._tray_notice_shown
-                and QSystemTrayIcon.isSystemTrayAvailable()
-                and self.tray_icon.isVisible()
-            ):
-                self._tray_notice_shown = True
-                self.tray_icon.showMessage(
+            if not self._tray_notice_shown:
+                if self._show_tray_notification(
                     "Download Booster",
                     "Minimized to system tray. Downloads continue in the background.",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    3000,
-                )
+                    download_id=None,
+                    duration_ms=3000,
+                ):
+                    self._tray_notice_shown = True
             return
         self.shutdown()
         super().closeEvent(event)

@@ -145,6 +145,23 @@
     toastEl.className = "db-vid-toast";
     toastEl.setAttribute("role", "status");
     toastEl.setAttribute("aria-live", "polite");
+    toastEl.addEventListener("click", (evt) => {
+      if (!toastEl || !toastEl.classList.contains("db-vid-toast-ok")) {
+        return;
+      }
+      evt.preventDefault();
+      evt.stopPropagation();
+      try {
+        if (chrome && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+          chrome.runtime.sendMessage({ type: "OPEN_APP" }, () => {
+            void chrome.runtime.lastError;
+          });
+        }
+      } catch {
+        // Ignore if extension context was invalidated
+      }
+      toastEl.classList.remove("db-vid-toast-show");
+    });
     const host = document.documentElement || document.body;
     if (host) {
       host.appendChild(toastEl);
@@ -161,6 +178,7 @@
       toastTimer = null;
     }
     toastEl.textContent = message;
+    toastEl.title = isError ? "" : "Click to open Download Booster";
     toastEl.className = `db-vid-toast db-vid-toast-show ${isError ? "db-vid-toast-err" : "db-vid-toast-ok"}`;
     toastTimer = setTimeout(() => {
       toastTimer = null;

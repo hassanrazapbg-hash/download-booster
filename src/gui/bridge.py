@@ -97,6 +97,7 @@ class AsyncDownloadBridge(QObject):
     download_error = Signal(str, str)
     stats_updated = Signal(int, float)
     settings_applied = Signal(object)
+    show_window_requested = Signal()
 
     def __init__(
         self,
@@ -181,6 +182,9 @@ class AsyncDownloadBridge(QObject):
         snapshot = fut.result(timeout=10.0)
         return snapshot.id
 
+    def _handle_api_show(self) -> None:
+        self._safe_emit(self.show_window_requested)
+
     def _sync_local_api(self, settings: AppSettings) -> None:
         with self._lock:
             current = self._api_server
@@ -211,6 +215,7 @@ class AsyncDownloadBridge(QObject):
                 queue_manager=self._manager,
                 on_media_probe=self._handle_api_media_probe,
                 on_media_download=self._handle_api_media_download,
+                on_show=self._handle_api_show,
             )
             try:
                 server.start()
@@ -463,7 +468,6 @@ class AsyncDownloadBridge(QObject):
         manager = self._manager
         if manager is None:
             return
-        self._safe_emit(self.status_changed, download_id, status)
 
         record = manager.get_download(download_id)
         if record is not None:
@@ -471,8 +475,11 @@ class AsyncDownloadBridge(QObject):
             snapshot = self._build_snapshot(record, segments=segments)
             self._safe_emit(self.download_updated, snapshot)
             self._safe_emit(self.segments_updated, download_id, segments)
+            self._safe_emit(self.status_changed, download_id, status)
             if status == "failed" and snapshot.error_message:
                 self._safe_emit(self.download_error, download_id, snapshot.error_message)
+        else:
+            self._safe_emit(self.status_changed, download_id, status)
         self._emit_stats()
 
     def refresh_all(self) -> Future[list[DownloadSnapshot]]:

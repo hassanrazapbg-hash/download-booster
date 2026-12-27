@@ -222,29 +222,6 @@ function sendToastToActiveTab(message, isError = false) {
   }
 }
 
-function showBrowserNotification(title, message) {
-  try {
-    if (!chrome.notifications || typeof chrome.notifications.create !== "function") {
-      return;
-    }
-    const notifId = `db-handoff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    chrome.notifications.create(
-      notifId,
-      {
-        type: "basic",
-        iconUrl: chrome.runtime.getURL("icons/icon128.png"),
-        title,
-        message
-      },
-      () => {
-        void chrome.runtime.lastError;
-      }
-    );
-  } catch {
-    // Best-effort browser notification
-  }
-}
-
 function cancelAndEraseDownload(id) {
   return new Promise((resolve) => {
     chrome.downloads.cancel(id, () => {
@@ -338,7 +315,6 @@ async function handleDeterminingFilename(downloadItem, safeSuggest) {
       await cancelAndEraseDownload(downloadItem.id);
       flashBadge("\u2713", "#16a34a");
       sendToastToActiveTab("Already sent to Download Booster", false);
-      showBrowserNotification("Already sent to Download Booster", displayName);
       return;
     }
 
@@ -392,7 +368,6 @@ async function handleDeterminingFilename(downloadItem, safeSuggest) {
       await cancelAndEraseDownload(downloadItem.id);
       flashBadge("\u2713", "#16a34a");
       sendToastToActiveTab(`Sent to Download Booster: ${displayName}`, false);
-      showBrowserNotification("Sent to Download Booster", displayName);
     } else {
       clearRecentHandoff(candidateUrls);
     }
@@ -1134,9 +1109,38 @@ async function handleDownloadMedia(message, sender) {
   }
 }
 
+async function handleOpenApp() {
+  const config = await getConfig();
+  if (!config.token) {
+    return { ok: false, error: "Auth token missing." };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BRIDGE_TIMEOUT_MS);
+  try {
+    const response = await fetch(`http://127.0.0.1:${config.port}/show`, {
+      method: "POST",
+      headers: {
+        "X-Auth-Token": config.token
+      },
+      signal: controller.signal
+    });
+    return { ok: response.ok };
+  } catch {
+    return { ok: false, error: "Download Booster desktop app is not reachable." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") {
     return false;
+  }
+  if (message.type === "OPEN_APP") {
+    handleOpenApp()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
+    return true;
   }
   if (message.type === "PROBE_MEDIA") {
     handleProbeMedia(message, sender)
