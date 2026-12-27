@@ -239,6 +239,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .db-vid-retry {

@@ -244,7 +244,10 @@ def probe_media(
     except MediaError:
         raise
     except Exception as exc:
-        raise MediaError(str(exc)) from exc
+        msg = str(exc)
+        if "drm protected" in msg.lower() or "this video is drm" in msg.lower():
+            raise MediaError("This video is DRM-protected and cannot be downloaded.") from exc
+        raise MediaError(msg) from exc
 
     if not isinstance(info, dict):
         raise MediaError("Failed to extract media info")
@@ -259,11 +262,10 @@ def probe_media(
         info = first_entry
 
     has_ffmpeg = resolve_ffmpeg_path() is not None
-    raw_formats = [
-        f
-        for f in (info.get("formats") or [])
-        if isinstance(f, dict) and _is_playable_format(f)
-    ]
+    all_formats = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+    raw_formats = [f for f in all_formats if _is_playable_format(f)]
+    if all_formats and not raw_formats and any(f.get("has_drm") for f in all_formats):
+        raise MediaError("This video is DRM-protected and cannot be downloaded.")
 
     best_audio_size: int | None = None
     for fmt in raw_formats:

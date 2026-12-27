@@ -236,11 +236,75 @@
     bodyEl.appendChild(wrap);
   }
 
+  function collectPageMediaCandidates() {
+    const candidates = [];
+    const seen = new Set();
+    const mediaRe = /\.(m3u8|mpd|mp4|m4v|webm|mov|mkv|ogv|flv|m4a|mp3|aac)(\?|#|\/|$)/i;
+    const skipRe = /\.(ts|m4s|cmfv|cmfa|vtt|srt|key)(\?|#|$)/i;
+
+    const addCandidate = (rawUrl, source) => {
+      if (!rawUrl || typeof rawUrl !== "string") {
+        return;
+      }
+      const trimmed = rawUrl.trim();
+      if (!trimmed || seen.has(trimmed)) {
+        return;
+      }
+      if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+        return;
+      }
+      if (skipRe.test(trimmed)) {
+        return;
+      }
+      seen.add(trimmed);
+      candidates.push({ url: trimmed, source });
+    };
+
+    const inspectVideoEl = (videoEl) => {
+      if (!videoEl) {
+        return;
+      }
+      addCandidate(videoEl.currentSrc, "video-element");
+      addCandidate(videoEl.src, "video-element");
+      const sources = videoEl.querySelectorAll ? videoEl.querySelectorAll("source") : [];
+      for (const srcEl of sources) {
+        addCandidate(srcEl.src, "video-element");
+      }
+    };
+
+    inspectVideoEl(activeVideo);
+    for (const v of document.querySelectorAll("video")) {
+      if (v !== activeVideo) {
+        inspectVideoEl(v);
+      }
+    }
+
+    try {
+      if (window.performance && typeof window.performance.getEntriesByType === "function") {
+        const entries = window.performance.getEntriesByType("resource");
+        const startIdx = Math.max(0, entries.length - 250);
+        for (let i = startIdx; i < entries.length; i += 1) {
+          const name = entries[i] && entries[i].name;
+          if (typeof name === "string" && mediaRe.test(name)) {
+            addCandidate(name, "resource-timing");
+          }
+        }
+      }
+    } catch {
+      // Ignore performance API restrictions
+    }
+
+    return candidates.slice(0, 25);
+  }
+
   function renderFormats(data, pageUrl) {
     ensureUI();
     const mediaTitle = (data && typeof data.title === "string" && data.title.trim())
       ? data.title.trim()
       : (document.title || "Download this video");
+    const downloadUrl = (data && typeof data.media_url === "string" && data.media_url.trim())
+      ? data.media_url.trim()
+      : pageUrl;
     const formats = Array.isArray(data && data.formats) ? data.formats : [];
 
     titleEl.textContent = mediaTitle;
@@ -285,7 +349,7 @@
       btn.addEventListener("click", (evt) => {
         evt.preventDefault();
         evt.stopPropagation();
-        requestMediaDownload(pageUrl, fmt, mediaTitle, btn);
+        requestMediaDownload(downloadUrl, fmt, mediaTitle, btn);
       });
 
       list.appendChild(btn);
@@ -294,7 +358,7 @@
     bodyEl.appendChild(list);
   }
 
-  function requestMediaDownload(pageUrl, fmt, mediaTitle, clickedBtn) {
+  function requestMediaDownload(downloadUrl, fmt, mediaTitle, clickedBtn) {
     if (clickedBtn) {
       clickedBtn.disabled = true;
     }
@@ -302,7 +366,7 @@
       chrome.runtime.sendMessage(
         {
           type: "DOWNLOAD_MEDIA",
-          url: pageUrl,
+          url: downloadUrl,
           format_selector: fmt.format_selector || "best",
           mode: fmt.mode || "video",
           quality_label: fmt.label || "",
@@ -331,7 +395,7 @@
       if (clickedBtn) {
         clickedBtn.disabled = false;
       }
-      showToast("Could not contact Download Booster.", true);
+      showToast("Extension was reloaded. Please refresh this page (F5) and try again.", true);
     }
   }
 
@@ -343,10 +407,17 @@
     renderLoading();
 
     try {
+      if (!chrome || !chrome.runtime || !chrome.runtime.id) {
+        isProbing = false;
+        renderError("Extension was reloaded. Please refresh this page (F5) and try again.", pageUrl);
+        return;
+      }
       chrome.runtime.sendMessage(
         {
           type: "PROBE_MEDIA",
-          url: pageUrl
+          url: pageUrl,
+          title: document.title || "",
+          candidates: collectPageMediaCandidates()
         },
         (resp) => {
           isProbing = false;
@@ -370,7 +441,7 @@
       );
     } catch {
       isProbing = false;
-      renderError("Could not contact Download Booster extension background.", pageUrl);
+      renderError("Extension was reloaded. Please refresh this page (F5) and try again.", pageUrl);
     }
   }
 
