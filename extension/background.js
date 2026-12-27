@@ -9,9 +9,11 @@ const DEFAULTS = {
 };
 
 const BRIDGE_TIMEOUT_MS = 1500;
-const MEDIA_PROBE_TIMEOUT_MS = 20000;
-const MEDIA_FALLBACK_PROBE_TIMEOUT_MS = 15000;
+const MEDIA_PROBE_TIMEOUT_MS = 30000;
+const MEDIA_GENERIC_PRIMARY_WITH_STREAMS_TIMEOUT_MS = 8000;
+const MEDIA_FALLBACK_PROBE_TIMEOUT_MS = 12000;
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 8000;
+const PROBE_CACHE_TTL_MS = 120000;
 const DUPLICATE_WINDOW_MS = 5000;
 const BADGE_DURATION_MS = 4000;
 const MAX_STREAMS_PER_TAB = 24;
@@ -19,6 +21,23 @@ const MAX_FALLBACK_PROBES = 4;
 const STREAM_STORAGE_PREFIX = "db_tab_streams_";
 const SKIP_PROTOCOLS = new Set(["blob:", "data:", "chrome:", "edge:", "file:", "about:"]);
 const GENERIC_FILENAMES = new Set(["", "download", "download.bin", "file", "uc"]);
+const KNOWN_YTDLP_PORTAL_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "youtube-nocookie.com",
+  "vimeo.com",
+  "twitch.tv",
+  "tiktok.com",
+  "instagram.com",
+  "facebook.com",
+  "fb.watch",
+  "x.com",
+  "twitter.com",
+  "reddit.com",
+  "dailymotion.com",
+  "soundcloud.com",
+  "bilibili.com"
+];
 
 const EXCLUDED_STREAM_HOSTS = [
   "googlevideo.com",
@@ -62,6 +81,8 @@ const DASH_CONTENT_TYPE_RE = /application\/dash\+xml/i;
 const recentHandoffs = new Map();
 const tabMediaStreams = new Map();
 const tabLastUrls = new Map();
+const probeResultCache = new Map();
+const probeInFlight = new Map();
 let badgeClearTimer = null;
 
 function getConfig() {
@@ -820,11 +841,21 @@ if (chrome.webRequest) {
   );
 }
 
+function clearTabProbeCache(tabId) {
+  const prefix = `${tabId}:`;
+  for (const key of probeResultCache.keys()) {
+    if (key.startsWith(prefix)) {
+      probeResultCache.delete(key);
+    }
+  }
+}
+
 if (chrome.tabs) {
   if (chrome.tabs.onRemoved) {
     chrome.tabs.onRemoved.addListener((tabId) => {
       tabLastUrls.delete(tabId);
       clearTabStreams(tabId);
+      clearTabProbeCache(tabId);
     });
   }
   if (chrome.tabs.onUpdated) {
@@ -918,17 +949,31 @@ function formatUserFriendlyProbeError(rawError, pageUrl, hadCandidates) {
   return cleaned || "Could not load video qualities for this page.";
 }
 
-async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs) {
+function isKnownYtdlpPortal(rawUrl) {
+  try {
+    const host = (new URL(rawUrl).hostname || "").toLowerCase();
+    return KNOWN_YTDLP_PORTAL_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
+async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs, bypassCache = false) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const backendTimeoutSec = Math.max(5, Math.min(25, Math.floor((timeoutMs - 2000) / 1000)));
   try {
+    const payload = { url: targetUrl, headers, timeout: backendTimeoutSec };
+    if (bypassCache) {
+      payload.bypass_cache = true;
+    }
     const response = await fetch(`http://127.0.0.1:${config.port}/api/media/probe`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Auth-Token": config.token
       },
-      body: JSON.stringify({ url: targetUrl, headers }),
+      body: JSON.stringify(payload),
       signal: controller.signal
     });
 
@@ -937,7 +982,16 @@ async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs) {
       return {
         ok: false,
         retryable: false,
+        unauthorized: true,
         error: "Unauthorized: check your Auth Token in the extension popup."
+      };
+    }
+    if (response.status === 504) {
+      return {
+        ok: false,
+        retryable: true,
+        timedOut: true,
+        error: (data && data.error) ? data.error : "Timed out while fetching video qualities."
       };
     }
     if (!response.ok) {
@@ -956,7 +1010,7 @@ async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs) {
     return { ok: true, data };
   } catch (err) {
     if (err && err.name === "AbortError") {
-      return { ok: false, retryable: false, timedOut: true, error: "Timed out while fetching video qualities." };
+      return { ok: false, retryable: true, timedOut: true, error: "Timed out while fetching video qualities." };
     }
     return {
       ok: false,
@@ -983,55 +1037,98 @@ async function handleProbeMedia(message, sender) {
     return { ok: false, error: "Invalid video page URL." };
   }
 
-  const pageTitle = typeof message.title === "string" ? message.title.trim() : "";
+  const bypassCache = Boolean(message.bypassCache);
   const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
-  const refererUrl = (sender && sender.tab && sender.tab.url) || targetUrl;
-  const headers = await buildMediaHeaders(targetUrl, refererUrl);
+  const cacheKey = `${tabId}:${normalizeTabUrl(targetUrl)}`;
 
-  const primary = await probeUrlWithBridge(config, targetUrl, headers, MEDIA_PROBE_TIMEOUT_MS);
-  if (primary.ok) {
-    return { ...primary.data, media_url: targetUrl, ok: true };
-  }
-  if (!primary.retryable) {
-    return { ok: false, error: primary.error };
-  }
-
-  const tabStreams = await loadTabStreams(tabId);
-  const candidates = rankStreamCandidates(tabStreams, message.candidates, targetUrl);
-
-  let lastCandidateError = "";
-  const maxAttempts = Math.min(candidates.length, MAX_FALLBACK_PROBES);
-  for (let i = 0; i < maxAttempts; i += 1) {
-    const candidate = candidates[i];
-    const candHeaders = await buildMediaHeaders(candidate.url, refererUrl, candidate.headers);
-    const probeRes = await probeUrlWithBridge(
-      config,
-      candidate.url,
-      candHeaders,
-      MEDIA_FALLBACK_PROBE_TIMEOUT_MS
-    );
-    if (probeRes.ok) {
-      const resolvedTitle = pageTitle || (probeRes.data && probeRes.data.title) || "Untitled Media";
-      return {
-        ...probeRes.data,
-        title: resolvedTitle,
-        media_url: candidate.url,
-        sniffed: true,
-        ok: true
-      };
+  if (!bypassCache) {
+    const cached = probeResultCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < PROBE_CACHE_TTL_MS) {
+      return cached.result;
     }
-    if (probeRes.unreachable) {
-      return { ok: false, error: probeRes.error };
+    const existing = probeInFlight.get(cacheKey);
+    if (existing) {
+      return existing;
     }
-    if (probeRes.error) {
-      lastCandidateError = probeRes.error;
-    }
+  } else {
+    probeResultCache.delete(cacheKey);
   }
 
-  return {
-    ok: false,
-    error: formatUserFriendlyProbeError(lastCandidateError || primary.error, targetUrl, candidates.length > 0)
+  const runProbe = async () => {
+    const pageTitle = typeof message.title === "string" ? message.title.trim() : "";
+    const refererUrl = (sender && sender.tab && sender.tab.url) || targetUrl;
+    const headers = await buildMediaHeaders(targetUrl, refererUrl);
+
+    const tabStreams = await loadTabStreams(tabId);
+    const candidates = rankStreamCandidates(tabStreams, message.candidates, targetUrl);
+    const primaryTimeoutMs =
+      candidates.length > 0 && !isKnownYtdlpPortal(targetUrl)
+        ? MEDIA_GENERIC_PRIMARY_WITH_STREAMS_TIMEOUT_MS
+        : MEDIA_PROBE_TIMEOUT_MS;
+
+    const primary = await probeUrlWithBridge(config, targetUrl, headers, primaryTimeoutMs, bypassCache);
+    if (primary.ok) {
+      const okRes = { ...primary.data, media_url: targetUrl, ok: true };
+      probeResultCache.set(cacheKey, { ts: Date.now(), result: okRes });
+      return okRes;
+    }
+    if (!primary.retryable) {
+      return { ok: false, error: primary.error };
+    }
+
+    // Re-load sniffed streams in case new manifests arrived while primary was probing.
+    const latestTabStreams = await loadTabStreams(tabId);
+    const latestCandidates = rankStreamCandidates(latestTabStreams, message.candidates, targetUrl);
+
+    let lastCandidateError = "";
+    const maxAttempts = Math.min(latestCandidates.length, MAX_FALLBACK_PROBES);
+    for (let i = 0; i < maxAttempts; i += 1) {
+      const candidate = latestCandidates[i];
+      const candHeaders = await buildMediaHeaders(candidate.url, refererUrl, candidate.headers);
+      const probeRes = await probeUrlWithBridge(
+        config,
+        candidate.url,
+        candHeaders,
+        MEDIA_FALLBACK_PROBE_TIMEOUT_MS,
+        bypassCache
+      );
+      if (probeRes.ok) {
+        const resolvedTitle = pageTitle || (probeRes.data && probeRes.data.title) || "Untitled Media";
+        const okRes = {
+          ...probeRes.data,
+          title: resolvedTitle,
+          media_url: candidate.url,
+          sniffed: true,
+          ok: true
+        };
+        probeResultCache.set(cacheKey, { ts: Date.now(), result: okRes });
+        return okRes;
+      }
+      if (probeRes.unreachable || probeRes.unauthorized) {
+        return { ok: false, error: probeRes.error };
+      }
+      if (probeRes.error) {
+        lastCandidateError = probeRes.error;
+      }
+    }
+
+    return {
+      ok: false,
+      error: formatUserFriendlyProbeError(lastCandidateError || primary.error, targetUrl, latestCandidates.length > 0)
+    };
   };
+
+  const promise = runProbe();
+  if (!bypassCache) {
+    probeInFlight.set(cacheKey, promise);
+  }
+  try {
+    return await promise;
+  } finally {
+    if (probeInFlight.get(cacheKey) === promise) {
+      probeInFlight.delete(cacheKey);
+    }
+  }
 }
 
 async function handleDownloadMedia(message, sender) {

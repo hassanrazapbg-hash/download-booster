@@ -165,8 +165,9 @@ class AsyncDownloadBridge(QObject):
             req.url,
             headers=req.headers,
             timeout=req.timeout,
+            bypass_cache=req.bypass_cache,
         )
-        return fut.result(timeout=max(20.0, float(req.timeout) + 5.0))
+        return fut.result(timeout=max(35.0, float(req.timeout) + 15.0))
 
     def _handle_api_media_download(self, req: BridgeMediaDownloadRequest) -> str:
         fut = self.enqueue_media(
@@ -581,8 +582,17 @@ class AsyncDownloadBridge(QObject):
         *,
         headers: dict[str, str] | None = None,
         timeout: float = 15.0,
+        bypass_cache: bool = False,
     ) -> Future[dict[str, Any]]:
         async def _op() -> dict[str, Any]:
+            if bypass_cache:
+                return await asyncio.to_thread(
+                    media_engine.probe_media,
+                    url.strip(),
+                    headers=headers,
+                    timeout=timeout,
+                    bypass_cache=True,
+                )
             return await asyncio.to_thread(
                 media_engine.probe_media,
                 url.strip(),

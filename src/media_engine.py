@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import copy
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -33,6 +35,41 @@ _NON_MEDIA_EXTS = frozenset(
 )
 _DIRECT_PROTOCOLS = frozenset({"http", "https"})
 _COMMON_WINDOWS_NODE = Path(r"C:\Program Files\nodejs\node.exe")
+_PROBE_CACHE_TTL_SECONDS = 120.0
+_PROBE_CACHE_MAX_ENTRIES = 64
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[tuple[str, bool, int], tuple[float, dict[str, Any]]] = {}
+_PROBE_INFLIGHT: dict[tuple[str, bool, int], _InFlightProbe] = {}
+_WARM_LOCK = threading.Lock()
+_WARMED = False
+
+
+class _InFlightProbe:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
+def warm_media_engine() -> None:
+    """Pre-import yt_dlp on a background thread to eliminate cold-start probe delay."""
+    global _WARMED
+    with _WARM_LOCK:
+        if _WARMED:
+            return
+        _WARMED = True
+    try:
+        import yt_dlp  # noqa: F401
+    except Exception:
+        pass
+
+
+def clear_probe_cache() -> None:
+    """Clear the in-memory probe_media result cache."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
 
 
 def resolve_js_runtimes() -> dict[str, dict[str, str]]:
@@ -213,45 +250,15 @@ def _height_label(height: int) -> str:
     return f"{height}p"
 
 
-def probe_media(
-    url: str,
-    headers: dict[str, str] | None = None,
-    timeout: float = 15.0,
-) -> dict[str, Any]:
-    """Probe a media URL with yt-dlp and return deduplicated quality options."""
-    cleaned_url = _validate_http_url(url)
+def _build_probe_result(
+    info: dict[str, Any],
+    cleaned_url: str,
+    has_ffmpeg: bool,
+) -> tuple[dict[str, Any], bool]:
+    """Normalize yt-dlp info dict into deduplicated quality options.
 
-    ydl_opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": timeout,
-        "skip_download": True,
-        "ignore_no_formats_error": True,
-        "format": None,
-        "js_runtimes": resolve_js_runtimes(),
-        "remote_components": ["ejs:github"],
-    }
-    safe_headers = _sanitize_headers_for_url(cleaned_url, headers)
-    if safe_headers:
-        ydl_opts["http_headers"] = safe_headers
-
-    try:
-        import yt_dlp
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(cleaned_url, download=False)
-    except MediaError:
-        raise
-    except Exception as exc:
-        msg = str(exc)
-        if "drm protected" in msg.lower() or "this video is drm" in msg.lower():
-            raise MediaError("This video is DRM-protected and cannot be downloaded.") from exc
-        raise MediaError(msg) from exc
-
-    if not isinstance(info, dict):
-        raise MediaError("Failed to extract media info")
-
+    Returns ``(result_dict, has_concrete_video_heights)``.
+    """
     if info.get("entries") and not info.get("formats"):
         first_entry = next(
             (entry for entry in info["entries"] if isinstance(entry, dict)),
@@ -261,7 +268,6 @@ def probe_media(
             raise MediaError("No playable media entries found")
         info = first_entry
 
-    has_ffmpeg = resolve_ffmpeg_path() is not None
     all_formats = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
     raw_formats = [f for f in all_formats if _is_playable_format(f)]
     if all_formats and not raw_formats and any(f.get("has_drm") for f in all_formats):
@@ -329,6 +335,7 @@ def probe_media(
             }
         )
 
+    has_concrete_heights = bool(options)
     if not options:
         raw_fallback_size = info.get("filesize")
         if raw_fallback_size is None:
@@ -356,7 +363,7 @@ def probe_media(
         }
     )
 
-    return {
+    result = {
         "title": str(info.get("title") or "Untitled Media").strip(),
         "duration": info.get("duration"),
         "thumbnail": info.get("thumbnail"),
@@ -365,6 +372,160 @@ def probe_media(
         "ffmpeg_available": has_ffmpeg,
         "formats": options,
     }
+    return result, has_concrete_heights
+
+
+def _is_drm_error_message(msg: str) -> bool:
+    low = msg.lower()
+    return "drm protected" in low or "this video is drm" in low
+
+
+def _prune_probe_cache(now: float) -> None:
+    expired = [k for k, (ts, _val) in _PROBE_CACHE.items() if now - ts >= _PROBE_CACHE_TTL_SECONDS]
+    for k in expired:
+        _PROBE_CACHE.pop(k, None)
+    while len(_PROBE_CACHE) > _PROBE_CACHE_MAX_ENTRIES:
+        oldest_key = min(_PROBE_CACHE.items(), key=lambda item: item[1][0])[0]
+        _PROBE_CACHE.pop(oldest_key, None)
+
+
+def probe_media(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+    *,
+    bypass_cache: bool = False,
+) -> dict[str, Any]:
+    """Probe a media URL with yt-dlp and return deduplicated quality options."""
+    cleaned_url = _validate_http_url(url)
+    has_ffmpeg = resolve_ffmpeg_path() is not None
+    is_youtube = _is_youtube_url(cleaned_url)
+
+    import yt_dlp
+
+    ydl_cls = yt_dlp.YoutubeDL
+    # Only cache when using real yt_dlp.YoutubeDL (keeps monkeypatched tests deterministic).
+    use_cache = not bypass_cache and isinstance(ydl_cls, type) and ydl_cls.__module__.startswith("yt_dlp")
+    cache_key = (cleaned_url, has_ffmpeg, id(ydl_cls))
+    inflight: _InFlightProbe | None = None
+    is_leader = False
+
+    if use_cache:
+        now = time.monotonic()
+        with _PROBE_CACHE_LOCK:
+            _prune_probe_cache(now)
+            cached = _PROBE_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _PROBE_CACHE_TTL_SECONDS:
+                return copy.deepcopy(cached[1])
+            existing_inflight = _PROBE_INFLIGHT.get(cache_key)
+            if existing_inflight is not None:
+                inflight = existing_inflight
+            else:
+                inflight = _InFlightProbe()
+                _PROBE_INFLIGHT[cache_key] = inflight
+                is_leader = True
+
+        if not is_leader and inflight is not None:
+            wait_secs = max(5.0, float(timeout) + 5.0)
+            if inflight.event.wait(timeout=wait_secs):
+                if inflight.error is not None:
+                    raise inflight.error
+                if inflight.result is not None:
+                    return copy.deepcopy(inflight.result)
+
+    effective_socket_timeout = max(3.0, min(float(timeout), 12.0))
+    base_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": effective_socket_timeout,
+        "retries": 1,
+        "extractor_retries": 1,
+        "fragment_retries": 0,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "format": None,
+    }
+    if is_youtube:
+        base_opts["js_runtimes"] = resolve_js_runtimes()
+        base_opts["remote_components"] = ["ejs:github"]
+
+    safe_headers = _sanitize_headers_for_url(cleaned_url, headers)
+    if safe_headers:
+        base_opts["http_headers"] = safe_headers
+
+    def _run_extract(extra_opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = dict(base_opts)
+        if extra_opts:
+            opts.update(extra_opts)
+        try:
+            with ydl_cls(opts) as ydl:
+                extracted = ydl.extract_info(cleaned_url, download=False)
+        except MediaError:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            if _is_drm_error_message(msg):
+                raise MediaError("This video is DRM-protected and cannot be downloaded.") from exc
+            raise MediaError(msg) from exc
+        if not isinstance(extracted, dict):
+            raise MediaError("Failed to extract media info")
+        return extracted
+
+    try:
+        result: dict[str, Any] | None = None
+        if is_youtube:
+            # Fast path: skip JS challenge solving & HLS/DASH manifest downloads during probe
+            # (probe only needs metadata/heights/sizes; downloads resolve fresh stream URLs).
+            fast_opts = {
+                "extractor_args": {
+                    "youtube": {
+                        "player_skip": ["js"],
+                        "skip": ["hls", "dash", "translated_subs"],
+                    }
+                }
+            }
+            fast_error: MediaError | None = None
+            try:
+                fast_info = _run_extract(fast_opts)
+                fast_result, has_heights = _build_probe_result(fast_info, cleaned_url, has_ffmpeg)
+                if has_heights:
+                    result = fast_result
+            except MediaError as exc:
+                if "drm-protected" in str(exc).lower():
+                    raise
+                fast_error = exc
+
+            if result is None:
+                try:
+                    full_info = _run_extract(
+                        {"extractor_args": {"youtube": {"skip": ["translated_subs"]}}}
+                    )
+                    result, _ = _build_probe_result(full_info, cleaned_url, has_ffmpeg)
+                except MediaError:
+                    if fast_error is not None:
+                        raise
+                    raise
+        else:
+            info = _run_extract()
+            result, _ = _build_probe_result(info, cleaned_url, has_ffmpeg)
+
+        if use_cache and is_leader and inflight is not None:
+            now = time.monotonic()
+            with _PROBE_CACHE_LOCK:
+                _PROBE_CACHE[cache_key] = (now, copy.deepcopy(result))
+                _prune_probe_cache(now)
+                inflight.result = copy.deepcopy(result)
+                _PROBE_INFLIGHT.pop(cache_key, None)
+                inflight.event.set()
+        return result
+    except BaseException as exc:
+        if use_cache and is_leader and inflight is not None:
+            with _PROBE_CACHE_LOCK:
+                inflight.error = exc
+                _PROBE_INFLIGHT.pop(cache_key, None)
+                inflight.event.set()
+        raise
 
 
 def _cleanup_partial_files(dest_dir: Path, stem: str) -> None:

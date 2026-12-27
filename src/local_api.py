@@ -32,6 +32,7 @@ class BridgeMediaProbeRequest:
     url: str
     headers: dict[str, str] | None = None
     timeout: float = 15.0
+    bypass_cache: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,7 +281,15 @@ class LocalApiServer:
                     if timeout <= 0:
                         raise ValueError("timeout must be a positive number")
 
-                return BridgeMediaProbeRequest(url=url, headers=headers, timeout=timeout)
+                raw_bypass = data.get("bypass_cache", False)
+                bypass_cache = bool(raw_bypass) if isinstance(raw_bypass, bool) else False
+
+                return BridgeMediaProbeRequest(
+                    url=url,
+                    headers=headers,
+                    timeout=timeout,
+                    bypass_cache=bypass_cache,
+                )
 
             @classmethod
             def _parse_media_download_request(
@@ -368,11 +377,18 @@ class LocalApiServer:
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
+                except TimeoutError:
+                    self._send_json(
+                        504,
+                        {"ok": False, "error": "Timed out while fetching video qualities."},
+                    )
+                    return
                 except MediaError as exc:
                     self._send_json(502, {"ok": False, "error": str(exc)})
                     return
                 except Exception as exc:
-                    self._send_json(502, {"ok": False, "error": str(exc)})
+                    msg = str(exc).strip() or "Failed to probe media URL."
+                    self._send_json(502, {"ok": False, "error": msg})
                     return
 
                 response: dict[str, Any] = {"ok": True}

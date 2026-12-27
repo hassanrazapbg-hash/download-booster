@@ -207,6 +207,11 @@ async function mockFetch(url, opts) {{
   const body = JSON.parse(opts.body);
   fetchCalls.push({{ url, body }});
   if (url.endsWith("/api/media/probe")) {{
+    if (body.url.includes("slow-spa.example.com/watch")) {{
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      throw err;
+    }}
     if (body.url.includes("aryplus.tv/video/v2/3/")) {{
       return {{
         ok: false,
@@ -346,6 +351,19 @@ vm.runInContext(fs.readFileSync({json.dumps(bg_path)}, "utf8"), sandbox);
     throw new Error("Expected friendly message, got: " + afterNav.error);
   }}
 
+  // 5. Primary webpage timeout still falls back to sniffed stream
+  const slowPage = "https://slow-spa.example.com/watch/ep1";
+  listeners.onBeforeRequest.forEach((fn) => fn({{ tabId: 8, method: "GET", url: masterUrl, initiator: "https://slow-spa.example.com" }}));
+  const slowResp = await sendMsg({{
+    type: "PROBE_MEDIA",
+    url: slowPage,
+    title: "Slow SPA Video",
+    candidates: [],
+  }}, 8, slowPage);
+  if (!slowResp.ok || slowResp.media_url !== masterUrl) {{
+    throw new Error("Expected fallback after primary timeout, got: " + JSON.stringify(slowResp));
+  }}
+
   console.log("ALL_JS_ASSERTIONS_PASSED");
 }})().catch((err) => {{
   console.error(err);
@@ -360,3 +378,58 @@ vm.runInContext(fs.readFileSync({json.dumps(bg_path)}, "utf8"), sandbox);
     )
     assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ALL_JS_ASSERTIONS_PASSED" in proc.stdout
+
+
+def test_youtube_fast_probe_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+            calls.append(dict(opts))
+
+        def __enter__(self) -> FakeYDL:
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            # First call uses fast player_skip=js; simulate empty formats to verify fallback.
+            yt_args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
+            if "js" in (yt_args.get("player_skip") or []):
+                return {"title": "Fallback YT", "formats": []}
+            return {
+                "title": "Fallback YT",
+                "formats": [
+                    {"format_id": "137", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080, "filesize": 10_000_000},
+                ],
+            }
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    res = probe_media("https://www.youtube.com/watch?v=fallback123")
+    assert len(calls) == 2
+    assert calls[0]["extractor_args"]["youtube"]["player_skip"] == ["js"]
+    assert "player_skip" not in calls[1]["extractor_args"]["youtube"]
+    assert any(f["height"] == 1080 for f in res["formats"])
+
+
+def test_local_api_media_probe_timeout_returns_504() -> None:
+    import httpx
+
+    from src.local_api import LocalApiServer
+
+    def _slow_probe(_req: Any) -> dict[str, Any]:
+        raise TimeoutError()
+
+    with LocalApiServer(port=0, token="probe-timeout-tok", on_media_probe=_slow_probe) as srv:
+        resp = httpx.post(
+            f"http://127.0.0.1:{srv.port}/api/media/probe",
+            headers={"X-Auth-Token": "probe-timeout-tok"},
+            json={"url": "https://example.com/video", "timeout": 10},
+            timeout=5.0,
+        )
+        assert resp.status_code == 504
+        body = resp.json()
+        assert body["ok"] is False
+        assert "timed out" in body["error"].lower()

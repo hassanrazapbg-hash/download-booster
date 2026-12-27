@@ -17,7 +17,9 @@
   let dismissedForUrl = null;
   let activeVideo = null;
   let dropdownOpen = false;
-  let isProbing = false;
+  let activeProbeId = 0;
+  let inFlightProbeUrl = null;
+  let hoverPrefetchTimer = null;
   let rafId = null;
   let mutationTimer = null;
   let toastTimer = null;
@@ -78,6 +80,15 @@
 
     downloadBtn.appendChild(icon);
     downloadBtn.appendChild(btnText);
+    downloadBtn.addEventListener("mouseenter", () => {
+      scheduleHoverPrefetch();
+    });
+    downloadBtn.addEventListener("mouseleave", () => {
+      if (hoverPrefetchTimer !== null) {
+        clearTimeout(hoverPrefetchTimer);
+        hoverPrefetchTimer = null;
+      }
+    });
     downloadBtn.addEventListener("click", (evt) => {
       evt.preventDefault();
       evt.stopPropagation();
@@ -246,7 +257,7 @@
       evt.preventDefault();
       evt.stopPropagation();
       probeCache.delete(pageUrl);
-      fetchQualities(pageUrl);
+      fetchQualities(pageUrl, { bypassCache: true });
     });
 
     wrap.appendChild(msg);
@@ -417,17 +428,44 @@
     }
   }
 
-  function fetchQualities(pageUrl) {
-    if (isProbing) {
+  function scheduleHoverPrefetch() {
+    if (hoverPrefetchTimer !== null) {
+      clearTimeout(hoverPrefetchTimer);
+    }
+    hoverPrefetchTimer = setTimeout(() => {
+      hoverPrefetchTimer = null;
+      const pageUrl = window.location.href;
+      if (dropdownOpen || probeCache.has(pageUrl) || inFlightProbeUrl === pageUrl) {
+        return;
+      }
+      fetchQualities(pageUrl, { silent: true });
+    }, 180);
+  }
+
+  function fetchQualities(pageUrl, options = {}) {
+    const silent = Boolean(options.silent);
+    const bypassCache = Boolean(options.bypassCache);
+    if (!bypassCache && inFlightProbeUrl === pageUrl) {
+      if (!silent) {
+        renderLoading();
+      }
       return;
     }
-    isProbing = true;
-    renderLoading();
+
+    const requestId = ++activeProbeId;
+    inFlightProbeUrl = pageUrl;
+    if (!silent) {
+      renderLoading();
+    }
 
     try {
       if (!chrome || !chrome.runtime || !chrome.runtime.id) {
-        isProbing = false;
-        renderError("Extension was reloaded. Please refresh this page (F5) and try again.", pageUrl);
+        if (requestId === activeProbeId) {
+          inFlightProbeUrl = null;
+        }
+        if (!silent) {
+          renderError("Extension was reloaded. Please refresh this page (F5) and try again.", pageUrl);
+        }
         return;
       }
       chrome.runtime.sendMessage(
@@ -435,31 +473,45 @@
           type: "PROBE_MEDIA",
           url: pageUrl,
           title: document.title || "",
-          candidates: collectPageMediaCandidates()
+          candidates: collectPageMediaCandidates(),
+          bypassCache
         },
         (resp) => {
-          isProbing = false;
-          if (pageUrl !== window.location.href || !dropdownOpen) {
+          if (requestId !== activeProbeId) {
+            return;
+          }
+          inFlightProbeUrl = null;
+          if (pageUrl !== window.location.href) {
             return;
           }
           if (chrome.runtime.lastError) {
-            renderError("Extension error: " + chrome.runtime.lastError.message, pageUrl);
+            if (dropdownOpen) {
+              renderError("Extension error: " + chrome.runtime.lastError.message, pageUrl);
+            }
             return;
           }
           if (!resp || !resp.ok) {
-            const errMsg = (resp && resp.error)
-              ? resp.error
-              : "Download Booster desktop app is closed or unreachable.";
-            renderError(errMsg, pageUrl);
+            if (dropdownOpen) {
+              const errMsg = (resp && resp.error)
+                ? resp.error
+                : "Download Booster desktop app is closed or unreachable.";
+              renderError(errMsg, pageUrl);
+            }
             return;
           }
           probeCache.set(pageUrl, resp);
-          renderFormats(resp, pageUrl);
+          if (dropdownOpen) {
+            renderFormats(resp, pageUrl);
+          }
         }
       );
     } catch {
-      isProbing = false;
-      renderError("Extension was reloaded. Please refresh this page (F5) and try again.", pageUrl);
+      if (requestId === activeProbeId) {
+        inFlightProbeUrl = null;
+      }
+      if (!silent && dropdownOpen) {
+        renderError("Extension was reloaded. Please refresh this page (F5) and try again.", pageUrl);
+      }
     }
   }
 
@@ -606,7 +658,12 @@
     }
     currentUrl = newUrl;
     dismissedForUrl = null;
-    isProbing = false;
+    activeProbeId += 1;
+    inFlightProbeUrl = null;
+    if (hoverPrefetchTimer !== null) {
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = null;
+    }
     closeDropdown();
     activeVideo = null;
     hideOverlay();

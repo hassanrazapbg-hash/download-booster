@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..categorizer import CATEGORIES
+from ..media_engine import warm_media_engine
 from ..settings import AppSettings, SettingsManager
 from ..updater import UpdateInfo, check_for_updates, launch_installer
 from ..version import APP_VERSION
@@ -708,6 +709,18 @@ class MainWindow(QMainWindow):
         self._startup_update_timer.timeout.connect(self._on_startup_update_timer)
         if enable_startup_update_check:
             self._startup_update_timer.start(2000)
+
+        if QApplication.platformName() != "offscreen":
+            QTimer.singleShot(800, self._schedule_media_warmup)
+
+    def _schedule_media_warmup(self) -> None:
+        if self._is_shutting_down:
+            return
+        threading.Thread(
+            target=warm_media_engine,
+            name="download-booster-media-warmup",
+            daemon=True,
+        ).start()
 
     def _build_toolbar(self) -> None:
         toolbar = QToolBar("Main Toolbar")

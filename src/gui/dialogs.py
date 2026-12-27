@@ -325,12 +325,16 @@ class AddUrlDialog(QDialog):
                 if self._probe_media_fn is not None:
                     res = self._probe_media_fn(url)
                     if hasattr(res, "result") and callable(res.result):
-                        res = res.result(timeout=25.0)
+                        res = res.result(timeout=40.0)
                 else:
                     res = media_engine.probe_media(url)
                 if not isinstance(res, dict):
                     raise RuntimeError("Invalid media probe response.")
                 self._media_probe_succeeded.emit(url, res)
+            except TimeoutError:
+                self._media_probe_failed.emit(
+                    url, "Timed out while fetching video qualities."
+                )
             except Exception as exc:
                 self._media_probe_failed.emit(url, str(exc) or "Failed to fetch qualities.")
 
