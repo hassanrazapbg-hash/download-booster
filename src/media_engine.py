@@ -18,6 +18,23 @@ from .categorizer import resolve_duplicate_path
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f]")
 _FORBIDDEN_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
 _WHITESPACE_RE = re.compile(r"\s+")
+_RESOLUTION_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[xX×]\s*(\d{3,4})(?!\d)")
+_HEIGHT_TOKEN_RE = re.compile(
+    r"(?<!\d)(4320|2160|1440|1080|720|540|480|360|240|144)p(?:\d{2,3})?(?!\w)",
+    re.IGNORECASE,
+)
+_TIER_WORD_RE = re.compile(
+    r"(?:^|[^a-z0-9])(8k|4k|uhd|2k|qhd|fhd)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_TIER_WORD_TO_HEIGHT = {
+    "8k": 4320,
+    "4k": 2160,
+    "uhd": 2160,
+    "2k": 1440,
+    "qhd": 1440,
+    "fhd": 1080,
+}
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
         "CON",
@@ -250,6 +267,132 @@ def _height_label(height: int) -> str:
     return f"{height}p"
 
 
+def _quality_label(height: int, width: int = 0) -> str:
+    if width > 0 and height > width and width >= 144:
+        return _height_label(width)
+    if width > 0 and width >= height:
+        if height == 4320 or (width >= 7680 and height >= 3000):
+            return "4320p (8K)" if height == 4320 else f"{height}p (8K)"
+        if height == 2160 or (width >= 3840 and height >= 1440):
+            return "2160p (4K)" if height == 2160 else f"{height}p (4K)"
+        if height == 1440 or (width >= 2560 and 1000 <= height < 1440):
+            return "1440p" if height == 1440 else f"{height}p (2K)"
+    return _height_label(height)
+
+
+def _infer_format_dimensions(fmt: dict[str, Any]) -> tuple[int, int, bool]:
+    """Return ``(width, height, height_was_explicit)`` for a yt-dlp format dict."""
+    try:
+        width = int(fmt.get("width") or 0)
+    except (TypeError, ValueError):
+        width = 0
+    try:
+        height = int(fmt.get("height") or 0)
+    except (TypeError, ValueError):
+        height = 0
+
+    explicit_height = height > 0
+
+    if height <= 0 or width <= 0:
+        res_str = str(fmt.get("resolution") or "")
+        match = _RESOLUTION_RE.search(res_str)
+        if match:
+            res_w, res_h = int(match.group(1)), int(match.group(2))
+            if width <= 0:
+                width = res_w
+            if height <= 0:
+                height = res_h
+
+    if height <= 0:
+        for field in ("format_note", "format_id", "format"):
+            text = str(fmt.get(field) or "")
+            if not text:
+                continue
+            token_match = _HEIGHT_TOKEN_RE.search(text)
+            if token_match:
+                height = int(token_match.group(1))
+                break
+            word_match = _TIER_WORD_RE.search(text)
+            if word_match:
+                height = _TIER_WORD_TO_HEIGHT[word_match.group(1).lower()]
+                break
+
+    return width, height, explicit_height
+
+
+def _effective_quality_height(width: int, height: int) -> int:
+    if width > 0 and height > width and width >= 144:
+        return width
+    return height
+
+
+def _max_probed_video_height(result: dict[str, Any]) -> int:
+    best = 0
+    for fmt in result.get("formats") or ():
+        if not isinstance(fmt, dict) or fmt.get("mode") != "video":
+            continue
+        raw_h = fmt.get("height")
+        try:
+            h = int(raw_h) if raw_h is not None else 0
+        except (TypeError, ValueError):
+            h = 0
+        if h > best:
+            best = h
+    return best
+
+
+def _is_youtube_fast_result_complete(
+    fast_info: dict[str, Any],
+    fast_result: dict[str, Any],
+    min_height: int | None,
+) -> bool:
+    if fast_info.get("is_live"):
+        return False
+    max_height = _max_probed_video_height(fast_result)
+    if max_height <= 0:
+        return False
+    if min_height is not None and min_height > 0 and max_height < min_height:
+        return False
+    raw_formats = [
+        f
+        for f in (fast_info.get("formats") or [])
+        if isinstance(f, dict) and _is_playable_format(f)
+    ]
+    has_adaptive_video = any(
+        f.get("vcodec") != "none" and f.get("acodec") in (None, "none")
+        for f in raw_formats
+    )
+    if not has_adaptive_video and max_height <= 360:
+        return False
+    return True
+
+
+def _pick_best_format_id(
+    candidates: list[dict[str, Any]],
+    has_ffmpeg: bool,
+) -> tuple[str, bool]:
+    """Choose the highest-quality format_id among candidates missing explicit height."""
+    pool = candidates
+    if not has_ffmpeg:
+        progressive = [f for f in candidates if f.get("acodec") not in (None, "none")]
+        if progressive:
+            pool = progressive
+
+    def _rank(fmt: dict[str, Any]) -> tuple[int, float, int]:
+        has_audio = 1 if fmt.get("acodec") not in (None, "none") else 0
+        try:
+            tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0.0)
+        except (TypeError, ValueError):
+            tbr = 0.0
+        size = _format_size(fmt) or 0
+        return (has_audio if not has_ffmpeg else 0, tbr, size)
+
+    chosen = max(pool, key=_rank)
+    fmt_id = str(chosen.get("format_id") or "").strip()
+    is_video_only = chosen.get("acodec") in (None, "none")
+    return fmt_id, is_video_only
+
+
 def _build_probe_result(
     info: dict[str, Any],
     cleaned_url: str,
@@ -282,22 +425,28 @@ def _build_probe_result(
             if size is not None and (best_audio_size is None or size > best_audio_size):
                 best_audio_size = size
 
-    grouped: dict[int, list[dict[str, Any]]] = {}
+    grouped: dict[int, list[tuple[dict[str, Any], int, int, bool]]] = {}
     for fmt in raw_formats:
         if fmt.get("vcodec") == "none":
             continue
-        raw_height = fmt.get("height")
-        try:
-            height = int(raw_height) if raw_height is not None else 0
-        except (TypeError, ValueError):
-            height = 0
-        if height <= 0:
+        width, raw_height, explicit_height = _infer_format_dimensions(fmt)
+        if raw_height <= 0:
             continue
-        grouped.setdefault(height, []).append(fmt)
+        grouped.setdefault(raw_height, []).append((fmt, width, raw_height, explicit_height))
+
+    video_only_heights = {
+        h
+        for h, entries in grouped.items()
+        if any(e[0].get("acodec") in (None, "none") for e in entries)
+    }
 
     options: list[dict[str, Any]] = []
-    for height in sorted(grouped.keys(), reverse=True):
-        candidates = grouped[height]
+    for raw_height in sorted(grouped.keys(), reverse=True):
+        entries = grouped[raw_height]
+        candidates = [e[0] for e in entries]
+        max_width = max((e[1] for e in entries), default=0)
+        has_explicit_height = any(e[3] for e in entries)
+
         if not has_ffmpeg:
             progressive = [
                 f for f in candidates if f.get("acodec") not in (None, "none")
@@ -319,19 +468,40 @@ def _build_probe_result(
             if est_size is None or size > est_size:
                 est_size = size
 
-        selector = (
-            f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
-            if has_ffmpeg
-            else f"best[height<={height}]/best"
+        has_video_only_here = any(
+            f.get("acodec") in (None, "none") for f in candidates
         )
+        lower_has_video_only = any(h < raw_height for h in video_only_heights)
+
+        if not has_explicit_height:
+            fmt_id, is_video_only = _pick_best_format_id(candidates, has_ffmpeg)
+            if fmt_id:
+                if has_ffmpeg and is_video_only:
+                    selector = f"{fmt_id}+bestaudio/{fmt_id}/bestvideo+bestaudio/best"
+                else:
+                    selector = f"{fmt_id}/best"
+            else:
+                selector = "bestvideo+bestaudio/best" if has_ffmpeg else "best"
+        elif has_ffmpeg:
+            if not has_video_only_here and lower_has_video_only:
+                selector = (
+                    f"best[height={raw_height}]/"
+                    f"bestvideo[height<={raw_height}]+bestaudio/best[height<={raw_height}]"
+                )
+            else:
+                selector = f"bestvideo[height<={raw_height}]+bestaudio/best[height<={raw_height}]"
+        else:
+            selector = f"best[height<={raw_height}]/best"
+
+        display_height = _effective_quality_height(max_width, raw_height)
         options.append(
             {
                 "format_selector": selector,
                 "mode": "video",
                 "ext": "mp4",
-                "height": height,
+                "height": display_height,
                 "filesize_approx": est_size,
-                "label": _height_label(height),
+                "label": _quality_label(raw_height, max_width),
             }
         )
 
@@ -395,11 +565,17 @@ def probe_media(
     timeout: float = 15.0,
     *,
     bypass_cache: bool = False,
+    min_height: int | None = None,
 ) -> dict[str, Any]:
     """Probe a media URL with yt-dlp and return deduplicated quality options."""
     cleaned_url = _validate_http_url(url)
     has_ffmpeg = resolve_ffmpeg_path() is not None
     is_youtube = _is_youtube_url(cleaned_url)
+    expected_min_height = (
+        int(min_height)
+        if isinstance(min_height, (int, float)) and not isinstance(min_height, bool) and min_height > 0
+        else None
+    )
 
     import yt_dlp
 
@@ -416,7 +592,9 @@ def probe_media(
             _prune_probe_cache(now)
             cached = _PROBE_CACHE.get(cache_key)
             if cached is not None and (now - cached[0]) < _PROBE_CACHE_TTL_SECONDS:
-                return copy.deepcopy(cached[1])
+                cached_max_h = _max_probed_video_height(cached[1])
+                if expected_min_height is None or cached_max_h >= expected_min_height:
+                    return copy.deepcopy(cached[1])
             existing_inflight = _PROBE_INFLIGHT.get(cache_key)
             if existing_inflight is not None:
                 inflight = existing_inflight
@@ -431,7 +609,9 @@ def probe_media(
                 if inflight.error is not None:
                     raise inflight.error
                 if inflight.result is not None:
-                    return copy.deepcopy(inflight.result)
+                    res_max_h = _max_probed_video_height(inflight.result)
+                    if expected_min_height is None or res_max_h >= expected_min_height:
+                        return copy.deepcopy(inflight.result)
 
     effective_socket_timeout = max(3.0, min(float(timeout), 12.0))
     base_opts: dict[str, Any] = {
@@ -475,49 +655,68 @@ def probe_media(
     try:
         result: dict[str, Any] | None = None
         if is_youtube:
-            # Fast path: skip JS challenge solving & HLS/DASH manifest downloads during probe
-            # (probe only needs metadata/heights/sizes; downloads resolve fresh stream URLs).
-            fast_opts = {
-                "extractor_args": {
-                    "youtube": {
-                        "player_skip": ["js"],
-                        "skip": ["hls", "dash", "translated_subs"],
+            fast_result_candidate: dict[str, Any] | None = None
+            fast_error: MediaError | None = None
+
+            if not bypass_cache:
+                # Fast path: skip JS challenge solving & HLS/DASH manifest downloads during probe
+                # when adaptive formats are returned cleanly; otherwise fall back to full extract.
+                fast_opts = {
+                    "extractor_args": {
+                        "youtube": {
+                            "player_skip": ["js"],
+                            "skip": ["hls", "dash", "translated_subs"],
+                        }
                     }
                 }
-            }
-            fast_error: MediaError | None = None
-            try:
-                fast_info = _run_extract(fast_opts)
-                fast_result, has_heights = _build_probe_result(fast_info, cleaned_url, has_ffmpeg)
-                if has_heights:
-                    result = fast_result
-            except MediaError as exc:
-                if "drm-protected" in str(exc).lower():
-                    raise
-                fast_error = exc
+                try:
+                    fast_info = _run_extract(fast_opts)
+                    fast_result, has_heights = _build_probe_result(
+                        fast_info, cleaned_url, has_ffmpeg
+                    )
+                    if has_heights:
+                        fast_result_candidate = fast_result
+                        if _is_youtube_fast_result_complete(
+                            fast_info, fast_result, expected_min_height
+                        ):
+                            result = fast_result
+                except MediaError as exc:
+                    if "drm-protected" in str(exc).lower():
+                        raise
+                    fast_error = exc
 
             if result is None:
                 try:
                     full_info = _run_extract(
                         {"extractor_args": {"youtube": {"skip": ["translated_subs"]}}}
                     )
-                    result, _ = _build_probe_result(full_info, cleaned_url, has_ffmpeg)
+                    full_result, _ = _build_probe_result(full_info, cleaned_url, has_ffmpeg)
+                    if fast_result_candidate is not None and _max_probed_video_height(
+                        fast_result_candidate
+                    ) > _max_probed_video_height(full_result):
+                        result = fast_result_candidate
+                    else:
+                        result = full_result
                 except MediaError:
-                    if fast_error is not None:
+                    if fast_result_candidate is not None:
+                        result = fast_result_candidate
+                    elif fast_error is not None:
                         raise
-                    raise
+                    else:
+                        raise
         else:
             info = _run_extract()
             result, _ = _build_probe_result(info, cleaned_url, has_ffmpeg)
 
-        if use_cache and is_leader and inflight is not None:
+        if isinstance(ydl_cls, type) and ydl_cls.__module__.startswith("yt_dlp"):
             now = time.monotonic()
             with _PROBE_CACHE_LOCK:
                 _PROBE_CACHE[cache_key] = (now, copy.deepcopy(result))
                 _prune_probe_cache(now)
-                inflight.result = copy.deepcopy(result)
-                _PROBE_INFLIGHT.pop(cache_key, None)
-                inflight.event.set()
+                if is_leader and inflight is not None:
+                    inflight.result = copy.deepcopy(result)
+                    _PROBE_INFLIGHT.pop(cache_key, None)
+                    inflight.event.set()
         return result
     except BaseException as exc:
         if use_cache and is_leader and inflight is not None:

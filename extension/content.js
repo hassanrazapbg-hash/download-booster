@@ -9,11 +9,12 @@
   const MIN_VIDEO_WIDTH = 260;
   const MIN_VIDEO_HEIGHT = 140;
   const MUTATION_DEBOUNCE_MS = 350;
-  const URL_POLL_MS = 1000;
+  const URL_POLL_MS = 500;
   const TOAST_DURATION_MS = 3500;
 
   let showVideoButton = true;
   let currentUrl = window.location.href;
+  let navigationResourceFloor = 0;
   let dismissedForUrl = null;
   let activeVideo = null;
   let dropdownOpen = false;
@@ -121,6 +122,9 @@
     const header = document.createElement("div");
     header.className = "db-vid-header";
 
+    const headerText = document.createElement("div");
+    headerText.className = "db-vid-header-text";
+
     titleEl = document.createElement("div");
     titleEl.className = "db-vid-title";
     titleEl.textContent = "Download this video";
@@ -129,8 +133,25 @@
     subtitleEl.className = "db-vid-subtitle";
     subtitleEl.textContent = "Choose quality";
 
-    header.appendChild(titleEl);
-    header.appendChild(subtitleEl);
+    headerText.appendChild(titleEl);
+    headerText.appendChild(subtitleEl);
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "db-vid-refresh";
+    refreshBtn.setAttribute("aria-label", "Refresh available qualities");
+    refreshBtn.title = "Refresh qualities";
+    refreshBtn.textContent = "\u21bb";
+    refreshBtn.addEventListener("click", (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      const pageUrl = window.location.href;
+      probeCache.delete(pageUrl);
+      fetchQualities(pageUrl, { bypassCache: true });
+    });
+
+    header.appendChild(headerText);
+    header.appendChild(refreshBtn);
 
     bodyEl = document.createElement("div");
     bodyEl.className = "db-vid-body";
@@ -265,13 +286,45 @@
     bodyEl.appendChild(wrap);
   }
 
+  function getActiveVideoHints() {
+    const vid = (activeVideo && activeVideo.isConnected) ? activeVideo : findBestVideo();
+    if (!vid) {
+      return { videoWidth: 0, videoHeight: 0, videoDuration: 0 };
+    }
+    const videoWidth = Number.isFinite(vid.videoWidth) && vid.videoWidth > 0 ? Math.round(vid.videoWidth) : 0;
+    const videoHeight = Number.isFinite(vid.videoHeight) && vid.videoHeight > 0 ? Math.round(vid.videoHeight) : 0;
+    const videoDuration = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+    return { videoWidth, videoHeight, videoDuration };
+  }
+
+  function getEffectiveVideoHeight(hints) {
+    if (!hints) {
+      return 0;
+    }
+    if (hints.videoWidth >= 144 && hints.videoHeight > hints.videoWidth) {
+      return hints.videoWidth;
+    }
+    return hints.videoHeight >= 144 ? hints.videoHeight : 0;
+  }
+
+  function getMaxProbedHeight(resp) {
+    const formats = Array.isArray(resp && resp.formats) ? resp.formats : [];
+    let best = 0;
+    for (const f of formats) {
+      if (f && f.mode === "video" && typeof f.height === "number" && f.height > best) {
+        best = f.height;
+      }
+    }
+    return best;
+  }
+
   function collectPageMediaCandidates() {
     const candidates = [];
     const seen = new Set();
     const mediaRe = /\.(m3u8|mpd|mp4|m4v|webm|mov|mkv|ogv|flv|m4a|mp3|aac)(\?|#|\/|$)/i;
     const skipRe = /\.(ts|m4s|cmfv|cmfa|vtt|srt|key)(\?|#|$)/i;
 
-    const addCandidate = (rawUrl, source) => {
+    const addCandidate = (rawUrl, source, startTime) => {
       if (!rawUrl || typeof rawUrl !== "string") {
         return;
       }
@@ -286,7 +339,11 @@
         return;
       }
       seen.add(trimmed);
-      candidates.push({ url: trimmed, source });
+      const entry = { url: trimmed, source };
+      if (typeof startTime === "number" && Number.isFinite(startTime) && startTime >= 0) {
+        entry.startTime = startTime;
+      }
+      candidates.push(entry);
     };
 
     const inspectVideoEl = (videoEl) => {
@@ -311,11 +368,12 @@
     try {
       if (window.performance && typeof window.performance.getEntriesByType === "function") {
         const entries = window.performance.getEntriesByType("resource");
-        const startIdx = Math.max(0, entries.length - 250);
+        const startIdx = Math.max(navigationResourceFloor, entries.length - 250);
         for (let i = startIdx; i < entries.length; i += 1) {
-          const name = entries[i] && entries[i].name;
+          const entry = entries[i];
+          const name = entry && entry.name;
           if (typeof name === "string" && mediaRe.test(name)) {
-            addCandidate(name, "resource-timing");
+            addCandidate(name, "resource-timing", entry.startTime);
           }
         }
       }
@@ -378,7 +436,10 @@
       btn.addEventListener("click", (evt) => {
         evt.preventDefault();
         evt.stopPropagation();
-        requestMediaDownload(downloadUrl, fmt, mediaTitle, btn);
+        const targetDownloadUrl = (fmt && typeof fmt.media_url === "string" && fmt.media_url.trim())
+          ? fmt.media_url.trim()
+          : downloadUrl;
+        requestMediaDownload(targetDownloadUrl, fmt, mediaTitle, btn);
       });
 
       list.appendChild(btn);
@@ -468,12 +529,16 @@
         }
         return;
       }
+      const hints = getActiveVideoHints();
       chrome.runtime.sendMessage(
         {
           type: "PROBE_MEDIA",
           url: pageUrl,
           title: document.title || "",
           candidates: collectPageMediaCandidates(),
+          videoWidth: hints.videoWidth,
+          videoHeight: hints.videoHeight,
+          videoDuration: hints.videoDuration,
           bypassCache
         },
         (resp) => {
@@ -499,7 +564,10 @@
             }
             return;
           }
-          probeCache.set(pageUrl, resp);
+          probeCache.set(pageUrl, {
+            ...resp,
+            _cachedVideoDuration: hints.videoDuration
+          });
           if (dropdownOpen) {
             renderFormats(resp, pageUrl);
           }
@@ -525,11 +593,23 @@
     dropdownEl.classList.add("db-vid-open");
 
     const pageUrl = window.location.href;
-    if (probeCache.has(pageUrl)) {
-      renderFormats(probeCache.get(pageUrl), pageUrl);
-    } else {
-      fetchQualities(pageUrl);
+    const cached = probeCache.get(pageUrl);
+    if (cached) {
+      const hints = getActiveVideoHints();
+      const effectiveHeight = getEffectiveVideoHeight(hints);
+      const cachedMaxHeight = getMaxProbedHeight(cached);
+      const cachedDur = typeof cached._cachedVideoDuration === "number" ? cached._cachedVideoDuration : 0;
+      const upgradedFromAd = cachedDur > 0 && cachedDur < 90 && hints.videoDuration > 180;
+      const higherResAvailable = effectiveHeight > 0 && cachedMaxHeight < effectiveHeight;
+      if (!upgradedFromAd && !higherResAvailable) {
+        renderFormats(cached, pageUrl);
+        return;
+      }
+      probeCache.delete(pageUrl);
+      fetchQualities(pageUrl, { bypassCache: true });
+      return;
     }
+    fetchQualities(pageUrl);
   }
 
   function isEligibleVideo(el) {
@@ -657,6 +737,14 @@
       return;
     }
     currentUrl = newUrl;
+    try {
+      if (window.performance && typeof window.performance.getEntriesByType === "function") {
+        navigationResourceFloor = window.performance.getEntriesByType("resource").length;
+      }
+    } catch {
+      // Ignore performance API restrictions
+    }
+    probeCache.delete(newUrl);
     dismissedForUrl = null;
     activeProbeId += 1;
     inFlightProbeUrl = null;
@@ -667,6 +755,15 @@
     closeDropdown();
     activeVideo = null;
     hideOverlay();
+    try {
+      if (chrome && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+        chrome.runtime.sendMessage({ type: "TAB_NAVIGATED", url: newUrl }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+    } catch {
+      // Ignore if extension context was invalidated
+    }
     setTimeout(rescanVideos, 250);
   }
 
@@ -738,6 +835,17 @@
       }
       if (message.type === "SHOW_TOAST" && typeof message.message === "string" && message.message.trim()) {
         showToast(message.message.trim(), Boolean(message.isError));
+        if (typeof sendResponse === "function") {
+          sendResponse({ ok: true });
+        }
+        return true;
+      }
+      if (message.type === "STREAMS_UPDATED") {
+        const pageUrl = window.location.href;
+        probeCache.delete(pageUrl);
+        if (dropdownOpen && !inFlightProbeUrl) {
+          fetchQualities(pageUrl, { bypassCache: false });
+        }
         if (typeof sendResponse === "function") {
           sendResponse({ ok: true });
         }

@@ -17,8 +17,9 @@ const PROBE_CACHE_TTL_MS = 120000;
 const DUPLICATE_WINDOW_MS = 5000;
 const BADGE_DURATION_MS = 4000;
 const MAX_STREAMS_PER_TAB = 24;
-const MAX_FALLBACK_PROBES = 4;
+const MAX_FALLBACK_PROBES = 6;
 const STREAM_STORAGE_PREFIX = "db_tab_streams_";
+const TAB_URL_STORAGE_PREFIX = "db_tab_url_";
 const SKIP_PROTOCOLS = new Set(["blob:", "data:", "chrome:", "edge:", "file:", "about:"]);
 const GENERIC_FILENAMES = new Set(["", "download", "download.bin", "file", "uc"]);
 const KNOWN_YTDLP_PORTAL_HOSTS = [
@@ -46,6 +47,7 @@ const EXCLUDED_STREAM_HOSTS = [
   "googlesyndication.com",
   "googleadservices.com",
   "imasdk.googleapis.com",
+  "dai.google.com",
   "2mdn.net",
   "adservice.google.com",
   "adnxs.com",
@@ -65,17 +67,29 @@ const EXCLUDED_STREAM_HOSTS = [
   "innovid.com",
   "teads.tv",
   "fwmrm.net",
-  "jwpltx.com"
+  "freewheel.tv",
+  "jwpltx.com",
+  "stickyadstv.com",
+  "serving-sys.com",
+  "flashtalking.com",
+  "extremereach.io",
+  "vidible.tv",
+  "adsafeprotected.com",
+  "casalemedia.com",
+  "smartadserver.com",
+  "doubleverify.com",
+  "adroll.com",
+  "cedexis.com"
 ];
 
 const SEGMENT_EXT_RE = /\.(ts|m4s|cmfv|cmfa|vtt|srt|ttml|key|jpg|jpeg|png|webp|gif|svg|css|js|mjs|json|woff2?|ttf|ico)$/i;
-const AD_PATH_RE = /\/(ads|vast|vpaid|preroll|midroll)\//i;
+const AD_PATH_RE = /\/(ads|vast|vpaid|preroll|midroll|postroll|adbreak|advert)\//i;
 const SEGMENT_PATH_RE = /((^|\/)(seg|chunk|frag|segment)[-_]|\/init\.mp4(\?|$))/i;
-const MASTER_MANIFEST_RE = /(^|[-_./])(master|manifest|index|playlist|adp(\.\d+)?|abr|multi|main)(\.|[-_]|$)/i;
-const VARIANT_MANIFEST_RE = /(^|[-_./])(chunklist|media[_-]|prog[_-]index|level[_-]|track[_-]|audio[_-]|video[_-]|v\.f\d+|a\.f\d+|\d{3,4}p|\d{3,4}k)(\.|[-_]|$)/i;
+const MASTER_MANIFEST_RE = /(^|[-_./])(master|manifest|index|playlist|adp(\.\d+)?|abr|multi|main|hls|dash|vod|live|auto|default)(\.|[-_]|$)/i;
+const VARIANT_MANIFEST_RE = /(^|[-_./])(chunklist|media[_-]|prog[_-]index|level[_-]|track[_-]|audio[_-]|video[_-]|sub[_-]|subs[_-]|subtitle|captions?|iframe|trickplay|rendition|band[_-]|bitrate[_-]|stream[_-]\d+|v\.f\d+|a\.f\d+|\d{3,4}p|\d{3,4}k)(\.|[-_]|$)/i;
 const DIRECT_VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv|ogv|flv)$/i;
 const DIRECT_AUDIO_EXT_RE = /\.(m4a|mp3|aac|ogg|opus)$/i;
-const HLS_CONTENT_TYPE_RE = /(application\/(vnd\.apple\.mpegurl|x-mpegurl)|audio\/(x-)?mpegurl)/i;
+const HLS_CONTENT_TYPE_RE = /(application\/(vnd\.apple\.mpegurl|x-mpegurl)|audio\/(x-)?mpegurl|text\/(vnd\.apple\.)?mpegurl)/i;
 const DASH_CONTENT_TYPE_RE = /application\/dash\+xml/i;
 
 const recentHandoffs = new Map();
@@ -540,6 +554,74 @@ function trimTabStreams(streamMap) {
   }
 }
 
+function persistTabUrl(tabId, normalizedUrl) {
+  if (typeof tabId !== "number" || tabId < 0 || !normalizedUrl) {
+    return;
+  }
+  try {
+    if (!chrome.storage || !chrome.storage.session) {
+      return;
+    }
+    chrome.storage.session.set({ [`${TAB_URL_STORAGE_PREFIX}${tabId}`]: normalizedUrl }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {
+    // Best-effort session persistence
+  }
+}
+
+function loadPersistedTabUrl(tabId) {
+  const inMem = tabLastUrls.get(tabId);
+  if (typeof inMem === "string" && inMem) {
+    return Promise.resolve(inMem);
+  }
+  return new Promise((resolve) => {
+    if (typeof tabId !== "number" || tabId < 0 || !chrome.storage || !chrome.storage.session) {
+      resolve("");
+      return;
+    }
+    const key = `${TAB_URL_STORAGE_PREFIX}${tabId}`;
+    chrome.storage.session.get([key], (items) => {
+      if (!chrome.runtime.lastError && items && typeof items[key] === "string") {
+        tabLastUrls.set(tabId, items[key]);
+        resolve(items[key]);
+      } else {
+        resolve("");
+      }
+    });
+  });
+}
+
+function clearPersistedTabUrl(tabId) {
+  tabLastUrls.delete(tabId);
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      chrome.storage.session.remove(`${TAB_URL_STORAGE_PREFIX}${tabId}`, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
+function notifyTabStreamsUpdated(tabId, kind) {
+  try {
+    if (typeof tabId !== "number" || tabId < 0 || !chrome.tabs || typeof chrome.tabs.sendMessage !== "function") {
+      return;
+    }
+    chrome.tabs.sendMessage(
+      tabId,
+      { type: "STREAMS_UPDATED", kind },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
+  } catch {
+    // Best-effort notification
+  }
+}
+
 function recordTabStream(tabId, url, meta = {}) {
   if (typeof tabId !== "number" || tabId < 0 || !isHttpUrl(url)) {
     return;
@@ -552,10 +634,12 @@ function recordTabStream(tabId, url, meta = {}) {
 
   const now = Date.now();
   const existing = streamMap.get(url);
+  const isNewStream = !existing;
   const mergedHeaders = {
     ...(existing && existing.headers ? existing.headers : {}),
     ...(meta.headers || {})
   };
+  const currentTabUrl = tabLastUrls.get(tabId) || "";
   const record = {
     url,
     kind: meta.kind || (existing && existing.kind) || "video",
@@ -567,6 +651,7 @@ function recordTabStream(tabId, url, meta = {}) {
       ? meta.contentLength
       : (existing && existing.contentLength) || 0,
     headers: mergedHeaders,
+    pageUrl: (existing && existing.pageUrl) || currentTabUrl,
     firstSeenAt: (existing && existing.firstSeenAt) || now,
     lastSeenAt: now
   };
@@ -574,6 +659,11 @@ function recordTabStream(tabId, url, meta = {}) {
   streamMap.set(url, record);
   trimTabStreams(streamMap);
   persistTabStreams(tabId, streamMap);
+
+  if (isNewStream && (record.kind === "hls" || record.kind === "dash")) {
+    clearTabProbeCache(tabId);
+    notifyTabStreamsUpdated(tabId, record.kind);
+  }
 }
 
 function removeTabStream(tabId, url) {
@@ -627,11 +717,19 @@ function rankStreamCandidates(streamMap, pageCandidates, pageUrl) {
   const combined = new Map();
   const normalizedPage = normalizeTabUrl(pageUrl);
 
-  const upsert = (url, meta) => {
+  const upsert = (url, meta, isResourceTiming = false) => {
     if (!isHttpUrl(url)) {
       return;
     }
     if (normalizeTabUrl(url) === normalizedPage) {
+      return;
+    }
+    if (
+      !isResourceTiming &&
+      meta.pageUrl &&
+      normalizedPage &&
+      normalizeTabUrl(meta.pageUrl) !== normalizedPage
+    ) {
       return;
     }
     const info = classifyMediaUrl(url, meta.contentType || "");
@@ -639,6 +737,7 @@ function rankStreamCandidates(streamMap, pageCandidates, pageUrl) {
       return;
     }
     const prev = combined.get(url);
+    const keepPrevTiming = Boolean(prev && isResourceTiming && prev.source === "webRequest");
     combined.set(url, {
       url,
       kind: info.kind,
@@ -652,28 +751,40 @@ function rankStreamCandidates(streamMap, pageCandidates, pageUrl) {
         ...(prev && prev.headers ? prev.headers : {}),
         ...(meta.headers || {})
       },
-      firstSeenAt: prev ? Math.min(prev.firstSeenAt, meta.firstSeenAt || prev.firstSeenAt) : (meta.firstSeenAt || Date.now()),
-      lastSeenAt: prev ? Math.max(prev.lastSeenAt, meta.lastSeenAt || prev.lastSeenAt) : (meta.lastSeenAt || Date.now())
+      firstSeenAt: keepPrevTiming
+        ? prev.firstSeenAt
+        : (prev ? Math.min(prev.firstSeenAt, meta.firstSeenAt || prev.firstSeenAt) : (meta.firstSeenAt || Date.now())),
+      lastSeenAt: keepPrevTiming
+        ? prev.lastSeenAt
+        : (prev ? Math.max(prev.lastSeenAt, meta.lastSeenAt || prev.lastSeenAt) : (meta.lastSeenAt || Date.now()))
     });
   };
 
   if (streamMap) {
     for (const rec of streamMap.values()) {
-      upsert(rec.url, rec);
+      upsert(rec.url, rec, false);
     }
   }
   if (Array.isArray(pageCandidates)) {
-    const baseTs = Date.now();
+    const baseTs = Date.now() - 60000;
     for (let i = 0; i < pageCandidates.length; i += 1) {
       const item = pageCandidates[i];
       if (typeof item === "string") {
-        upsert(item, { source: "resource-timing", firstSeenAt: baseTs - (pageCandidates.length - i), lastSeenAt: baseTs - (pageCandidates.length - i) });
+        upsert(item, { source: "resource-timing", firstSeenAt: baseTs + i, lastSeenAt: baseTs + i }, true);
       } else if (item && typeof item.url === "string") {
-        upsert(item.url, {
-          source: item.source || "resource-timing",
-          firstSeenAt: baseTs - (pageCandidates.length - i),
-          lastSeenAt: baseTs - (pageCandidates.length - i)
-        });
+        const startOffset =
+          typeof item.startTime === "number" && Number.isFinite(item.startTime) && item.startTime >= 0
+            ? Math.min(59000, Math.floor(item.startTime))
+            : i;
+        upsert(
+          item.url,
+          {
+            source: item.source || "resource-timing",
+            firstSeenAt: baseTs + startOffset,
+            lastSeenAt: baseTs + startOffset
+          },
+          true
+        );
       }
     }
   }
@@ -853,7 +964,7 @@ function clearTabProbeCache(tabId) {
 if (chrome.tabs) {
   if (chrome.tabs.onRemoved) {
     chrome.tabs.onRemoved.addListener((tabId) => {
-      tabLastUrls.delete(tabId);
+      clearPersistedTabUrl(tabId);
       clearTabStreams(tabId);
       clearTabProbeCache(tabId);
     });
@@ -864,11 +975,27 @@ if (chrome.tabs) {
         return;
       }
       const normalized = normalizeTabUrl(changeInfo.url);
-      const previous = tabLastUrls.get(tabId);
-      tabLastUrls.set(tabId, normalized);
-      if (previous && previous !== normalized) {
-        clearTabStreams(tabId);
+      if (!normalized) {
+        return;
       }
+      const previousInMem = tabLastUrls.get(tabId);
+      if (previousInMem) {
+        tabLastUrls.set(tabId, normalized);
+        persistTabUrl(tabId, normalized);
+        if (previousInMem !== normalized) {
+          clearTabStreams(tabId);
+          clearTabProbeCache(tabId);
+        }
+        return;
+      }
+      void loadPersistedTabUrl(tabId).then((persistedPrev) => {
+        tabLastUrls.set(tabId, normalized);
+        persistTabUrl(tabId, normalized);
+        if (persistedPrev && persistedPrev !== normalized) {
+          clearTabStreams(tabId);
+          clearTabProbeCache(tabId);
+        }
+      });
     });
   }
 }
@@ -958,7 +1085,142 @@ function isKnownYtdlpPortal(rawUrl) {
   }
 }
 
-async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs, bypassCache = false) {
+function getExpectedVideoHeight(videoWidth, videoHeight) {
+  const w = typeof videoWidth === "number" && Number.isFinite(videoWidth) ? Math.round(videoWidth) : 0;
+  const h = typeof videoHeight === "number" && Number.isFinite(videoHeight) ? Math.round(videoHeight) : 0;
+  if (w >= 144 && h > w) {
+    return w;
+  }
+  return h >= 144 ? h : 0;
+}
+
+function summarizeProbeFormats(data) {
+  const formats = Array.isArray(data && data.formats) ? data.formats : [];
+  const heights = new Set();
+  let maxHeight = 0;
+  for (const f of formats) {
+    if (!f || f.mode !== "video") {
+      continue;
+    }
+    const h = typeof f.height === "number" && Number.isFinite(f.height) ? f.height : 0;
+    if (h > 0) {
+      heights.add(h);
+      if (h > maxHeight) {
+        maxHeight = h;
+      }
+    }
+  }
+  const duration =
+    data && typeof data.duration === "number" && Number.isFinite(data.duration) && data.duration > 0
+      ? data.duration
+      : 0;
+  return {
+    maxHeight,
+    videoCount: heights.size,
+    hasConcreteHeights: heights.size > 0,
+    duration
+  };
+}
+
+function isBetterProbeEntry(next, current, expectedHeight, expectedDuration) {
+  if (!current) {
+    return true;
+  }
+  const a = next.summary;
+  const b = current.summary;
+  if (expectedHeight > 0) {
+    const aMeets = a.maxHeight >= expectedHeight ? 1 : 0;
+    const bMeets = b.maxHeight >= expectedHeight ? 1 : 0;
+    if (aMeets !== bMeets) {
+      return aMeets > bMeets;
+    }
+  }
+  if (expectedDuration >= 120 && a.duration > 0 && b.duration > 0) {
+    const aIsShortAd = a.duration < 60 && expectedDuration >= 120 ? 1 : 0;
+    const bIsShortAd = b.duration < 60 && expectedDuration >= 120 ? 1 : 0;
+    if (aIsShortAd !== bIsShortAd) {
+      return aIsShortAd < bIsShortAd;
+    }
+  }
+  if (a.maxHeight !== b.maxHeight) {
+    return a.maxHeight > b.maxHeight;
+  }
+  if (a.videoCount !== b.videoCount) {
+    return a.videoCount > b.videoCount;
+  }
+  if (a.hasConcreteHeights !== b.hasConcreteHeights) {
+    return a.hasConcreteHeights;
+  }
+  return false;
+}
+
+function areSameVideoManifests(a, b) {
+  if (!a || !b || !a.mediaUrl || !b.mediaUrl || a.mediaUrl === b.mediaUrl) {
+    return false;
+  }
+  if (a.summary.duration > 30 && b.summary.duration > 30) {
+    if (Math.abs(a.summary.duration - b.summary.duration) <= 5) {
+      return true;
+    }
+  }
+  try {
+    const dirA = getStreamDirectoryKey(a.mediaUrl);
+    const dirB = getStreamDirectoryKey(b.mediaUrl);
+    return dirA === dirB;
+  } catch {
+    return false;
+  }
+}
+
+function mergeComplementaryProbes(best, probedEntries) {
+  if (!best || !best.data || !Array.isArray(best.data.formats)) {
+    return best;
+  }
+  const baseFormats = best.data.formats.map((f) => ({ ...f }));
+  const existingHeights = new Set();
+  for (const f of baseFormats) {
+    if (f && f.mode === "video" && typeof f.height === "number" && f.height > 0) {
+      existingHeights.add(f.height);
+    }
+  }
+
+  let mergedAny = false;
+  for (const entry of probedEntries) {
+    if (entry === best || !entry || !entry.data || !Array.isArray(entry.data.formats)) {
+      continue;
+    }
+    if (!areSameVideoManifests(best, entry)) {
+      continue;
+    }
+    for (const f of entry.data.formats) {
+      if (!f || f.mode !== "video" || typeof f.height !== "number" || f.height <= 0) {
+        continue;
+      }
+      if (!existingHeights.has(f.height)) {
+        existingHeights.add(f.height);
+        baseFormats.push({ ...f, media_url: entry.mediaUrl });
+        mergedAny = true;
+      }
+    }
+  }
+
+  if (!mergedAny) {
+    return best;
+  }
+
+  const videoFormats = baseFormats
+    .filter((f) => f && f.mode === "video")
+    .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+  const otherFormats = baseFormats.filter((f) => !f || f.mode !== "video");
+  const mergedData = { ...best.data, formats: [...videoFormats, ...otherFormats] };
+  return {
+    ...best,
+    data: mergedData,
+    summary: summarizeProbeFormats(mergedData)
+  };
+}
+
+async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs, bypassCache = false, minHeight = 0) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const backendTimeoutSec = Math.max(5, Math.min(25, Math.floor((timeoutMs - 2000) / 1000)));
@@ -966,6 +1228,9 @@ async function probeUrlWithBridge(config, targetUrl, headers, timeoutMs, bypassC
     const payload = { url: targetUrl, headers, timeout: backendTimeoutSec };
     if (bypassCache) {
       payload.bypass_cache = true;
+    }
+    if (typeof minHeight === "number" && Number.isFinite(minHeight) && minHeight > 0) {
+      payload.min_height = Math.round(minHeight);
     }
     const response = await fetch(`http://127.0.0.1:${config.port}/api/media/probe`, {
       method: "POST",
@@ -1039,12 +1304,32 @@ async function handleProbeMedia(message, sender) {
 
   const bypassCache = Boolean(message.bypassCache);
   const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
-  const cacheKey = `${tabId}:${normalizeTabUrl(targetUrl)}`;
+  const normalizedTarget = normalizeTabUrl(targetUrl);
+  const cacheKey = `${tabId}:${normalizedTarget}`;
+  const expectedHeight = getExpectedVideoHeight(message.videoWidth, message.videoHeight);
+  const expectedDuration =
+    typeof message.videoDuration === "number" && Number.isFinite(message.videoDuration) && message.videoDuration > 0
+      ? message.videoDuration
+      : 0;
+
+  if (tabId >= 0 && normalizedTarget) {
+    const prevTabUrl = await loadPersistedTabUrl(tabId);
+    if (prevTabUrl && prevTabUrl !== normalizedTarget) {
+      clearTabStreams(tabId);
+      clearTabProbeCache(tabId);
+    }
+    tabLastUrls.set(tabId, normalizedTarget);
+    persistTabUrl(tabId, normalizedTarget);
+  }
 
   if (!bypassCache) {
     const cached = probeResultCache.get(cacheKey);
     if (cached && (Date.now() - cached.ts) < PROBE_CACHE_TTL_MS) {
-      return cached.result;
+      const cachedSummary = summarizeProbeFormats(cached.result);
+      if (expectedHeight <= 0 || cachedSummary.maxHeight >= expectedHeight) {
+        return cached.result;
+      }
+      probeResultCache.delete(cacheKey);
     }
     const existing = probeInFlight.get(cacheKey);
     if (existing) {
@@ -1058,21 +1343,49 @@ async function handleProbeMedia(message, sender) {
     const pageTitle = typeof message.title === "string" ? message.title.trim() : "";
     const refererUrl = (sender && sender.tab && sender.tab.url) || targetUrl;
     const headers = await buildMediaHeaders(targetUrl, refererUrl);
+    const knownPortal = isKnownYtdlpPortal(targetUrl);
 
     const tabStreams = await loadTabStreams(tabId);
     const candidates = rankStreamCandidates(tabStreams, message.candidates, targetUrl);
     const primaryTimeoutMs =
-      candidates.length > 0 && !isKnownYtdlpPortal(targetUrl)
+      candidates.length > 0 && !knownPortal
         ? MEDIA_GENERIC_PRIMARY_WITH_STREAMS_TIMEOUT_MS
         : MEDIA_PROBE_TIMEOUT_MS;
 
-    const primary = await probeUrlWithBridge(config, targetUrl, headers, primaryTimeoutMs, bypassCache);
+    let bestEntry = null;
+    const probedEntries = [];
+
+    const primary = await probeUrlWithBridge(
+      config,
+      targetUrl,
+      headers,
+      primaryTimeoutMs,
+      bypassCache,
+      expectedHeight
+    );
     if (primary.ok) {
-      const okRes = { ...primary.data, media_url: targetUrl, ok: true };
-      probeResultCache.set(cacheKey, { ts: Date.now(), result: okRes });
-      return okRes;
-    }
-    if (!primary.retryable) {
+      const primarySummary = summarizeProbeFormats(primary.data);
+      const primaryEntry = {
+        data: primary.data,
+        mediaUrl: targetUrl,
+        summary: primarySummary,
+        sniffed: false,
+        candidate: null
+      };
+      bestEntry = primaryEntry;
+      probedEntries.push(primaryEntry);
+
+      const primaryLooksIncomplete =
+        !primarySummary.hasConcreteHeights ||
+        (expectedHeight > 0 && primarySummary.maxHeight < expectedHeight) ||
+        (!knownPortal && primarySummary.videoCount <= 1);
+
+      if (!primaryLooksIncomplete || knownPortal) {
+        const okRes = { ...primary.data, media_url: targetUrl, ok: true };
+        probeResultCache.set(cacheKey, { ts: Date.now(), result: okRes });
+        return okRes;
+      }
+    } else if (!primary.retryable) {
       return { ok: false, error: primary.error };
     }
 
@@ -1081,35 +1394,102 @@ async function handleProbeMedia(message, sender) {
     const latestCandidates = rankStreamCandidates(latestTabStreams, message.candidates, targetUrl);
 
     let lastCandidateError = "";
+    const probedMasterDirs = new Set();
     const maxAttempts = Math.min(latestCandidates.length, MAX_FALLBACK_PROBES);
     for (let i = 0; i < maxAttempts; i += 1) {
       const candidate = latestCandidates[i];
+      const candDir = getStreamDirectoryKey(candidate.url);
+
+      // Skip variant playlists in a directory where a master manifest already succeeded cleanly.
+      if (
+        candidate.isVariantHint &&
+        !candidate.isMasterHint &&
+        probedMasterDirs.has(candDir)
+      ) {
+        continue;
+      }
+
       const candHeaders = await buildMediaHeaders(candidate.url, refererUrl, candidate.headers);
       const probeRes = await probeUrlWithBridge(
         config,
         candidate.url,
         candHeaders,
         MEDIA_FALLBACK_PROBE_TIMEOUT_MS,
-        bypassCache
+        bypassCache,
+        expectedHeight
       );
       if (probeRes.ok) {
-        const resolvedTitle = pageTitle || (probeRes.data && probeRes.data.title) || "Untitled Media";
-        const okRes = {
-          ...probeRes.data,
-          title: resolvedTitle,
-          media_url: candidate.url,
+        const summary = summarizeProbeFormats(probeRes.data);
+        const entry = {
+          data: probeRes.data,
+          mediaUrl: candidate.url,
+          summary,
           sniffed: true,
-          ok: true
+          candidate
         };
-        probeResultCache.set(cacheKey, { ts: Date.now(), result: okRes });
-        return okRes;
+        probedEntries.push(entry);
+        if (
+          (candidate.kind === "hls" || candidate.kind === "dash") &&
+          summary.videoCount >= 2 &&
+          !candidate.isVariantHint
+        ) {
+          probedMasterDirs.add(candDir);
+        }
+        if (isBetterProbeEntry(entry, bestEntry, expectedHeight, expectedDuration)) {
+          bestEntry = entry;
+        }
+
+        const meetsExpectation =
+          bestEntry &&
+          bestEntry.summary.videoCount >= 2 &&
+          (expectedHeight <= 0 || bestEntry.summary.maxHeight >= expectedHeight);
+
+        if (meetsExpectation) {
+          // Check if any remaining candidate is a distinct master manifest (e.g. DASH/HEVC 4K
+          // alongside HLS 1080p); if not, stop early to stay snappy.
+          let hasDistinctMasterAhead = false;
+          for (let j = i + 1; j < maxAttempts; j += 1) {
+            const nextCand = latestCandidates[j];
+            const nextDir = getStreamDirectoryKey(nextCand.url);
+            const isDistinctMaster =
+              (nextCand.kind === "dash" || (nextCand.kind === "hls" && nextCand.isMasterHint && !nextCand.isVariantHint)) &&
+              (nextDir !== candDir || nextCand.kind !== candidate.kind);
+            if (isDistinctMaster) {
+              hasDistinctMasterAhead = true;
+              break;
+            }
+          }
+          if (!hasDistinctMasterAhead) {
+            break;
+          }
+        }
+      } else {
+        if (probeRes.unreachable || probeRes.unauthorized) {
+          if (bestEntry) {
+            break;
+          }
+          return { ok: false, error: probeRes.error };
+        }
+        if (probeRes.error) {
+          lastCandidateError = probeRes.error;
+        }
       }
-      if (probeRes.unreachable || probeRes.unauthorized) {
-        return { ok: false, error: probeRes.error };
-      }
-      if (probeRes.error) {
-        lastCandidateError = probeRes.error;
-      }
+    }
+
+    if (bestEntry) {
+      const finalEntry = mergeComplementaryProbes(bestEntry, probedEntries);
+      const resolvedTitle = finalEntry.sniffed
+        ? (pageTitle || (finalEntry.data && finalEntry.data.title) || "Untitled Media")
+        : ((finalEntry.data && finalEntry.data.title) || pageTitle || "Untitled Media");
+      const okRes = {
+        ...finalEntry.data,
+        title: resolvedTitle,
+        media_url: finalEntry.mediaUrl,
+        ...(finalEntry.sniffed ? { sniffed: true } : {}),
+        ok: true
+      };
+      probeResultCache.set(cacheKey, { ts: Date.now(), result: okRes });
+      return okRes;
     }
 
     return {
@@ -1232,6 +1612,20 @@ async function handleOpenApp() {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") {
     return false;
+  }
+  if (message.type === "TAB_NAVIGATED") {
+    const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+    const normalized = normalizeTabUrl(typeof message.url === "string" ? message.url : "");
+    if (tabId >= 0) {
+      if (normalized) {
+        tabLastUrls.set(tabId, normalized);
+        persistTabUrl(tabId, normalized);
+      }
+      clearTabStreams(tabId);
+      clearTabProbeCache(tabId);
+    }
+    sendResponse({ ok: true });
+    return true;
   }
   if (message.type === "OPEN_APP") {
     handleOpenApp()

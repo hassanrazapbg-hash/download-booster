@@ -433,3 +433,424 @@ def test_local_api_media_probe_timeout_returns_504() -> None:
         body = resp.json()
         assert body["ok"] is False
         assert "timed out" in body["error"].lower()
+
+
+def test_probe_media_portrait_ultrawide_inferred_height_and_mixed_muxed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(media_engine, "resolve_ffmpeg_path", lambda: r"C:\bin\ffmpeg.exe")
+
+    def _run_with_formats(formats: list[dict[str, Any]]) -> dict[str, Any]:
+        class FakeYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> FakeYDL:
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+            def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                return {"title": "Test Video", "formats": formats}
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+        return probe_media("https://example.com/watch/test")
+
+    # 1. Portrait / vertical video (Shorts, TikTok, Reels): 2160x3840 & 1080x1920
+    portrait = _run_with_formats(
+        [
+            {"format_id": "v4k", "width": 2160, "height": 3840, "vcodec": "vp9", "acodec": "none"},
+            {"format_id": "v1080", "width": 1080, "height": 1920, "vcodec": "avc1", "acodec": "none"},
+            {"format_id": "a1", "vcodec": "none", "acodec": "opus"},
+        ]
+    )
+    p_videos = [f for f in portrait["formats"] if f["mode"] == "video"]
+    assert [f["label"] for f in p_videos] == ["2160p (4K)", "1080p"]
+    assert [f["height"] for f in p_videos] == [2160, 1080]
+    assert "height<=3840" in p_videos[0]["format_selector"]
+    assert "height<=1920" in p_videos[1]["format_selector"]
+
+    # 2. Ultrawide Cinema 4K (3840x1600) & 2K (2560x1080)
+    ultrawide = _run_with_formats(
+        [
+            {"format_id": "u4k", "width": 3840, "height": 1600, "vcodec": "vp9", "acodec": "none"},
+            {"format_id": "u2k", "width": 2560, "height": 1080, "vcodec": "vp9", "acodec": "none"},
+        ]
+    )
+    u_videos = [f for f in ultrawide["formats"] if f["mode"] == "video"]
+    assert [f["label"] for f in u_videos] == ["1600p (4K)", "1080p (2K)"]
+
+    # 3. Missing height field inferred from format_note / format_id / resolution
+    inferred = _run_with_formats(
+        [
+            {"format_id": "hls-4k", "vcodec": "avc1", "acodec": "mp4a", "format_note": "2160p60", "tbr": 14000},
+            {"format_id": "hls-2k", "vcodec": "avc1", "acodec": "mp4a", "resolution": "2560x1440", "tbr": 7000},
+        ]
+    )
+    i_videos = [f for f in inferred["formats"] if f["mode"] == "video"]
+    assert [f["label"] for f in i_videos] == ["2160p (4K)", "1440p"]
+    assert i_videos[0]["format_selector"].startswith("hls-4k/")
+    assert i_videos[1]["format_selector"].startswith("hls-2k/")
+
+    # 4. Mixed muxed 2160p + video-only 1080p -> must not downgrade 2160p to 1080p
+    mixed = _run_with_formats(
+        [
+            {"format_id": "m2160", "width": 3840, "height": 2160, "vcodec": "avc1", "acodec": "mp4a"},
+            {"format_id": "v1080", "width": 1920, "height": 1080, "vcodec": "avc1", "acodec": "none"},
+            {"format_id": "a1", "vcodec": "none", "acodec": "mp4a"},
+        ]
+    )
+    m_videos = [f for f in mixed["formats"] if f["mode"] == "video"]
+    assert m_videos[0]["height"] == 2160
+    assert m_videos[0]["format_selector"].startswith("best[height=2160]/")
+
+
+def test_youtube_fast_probe_falls_back_when_truncated_or_below_min_height(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(media_engine, "resolve_ffmpeg_path", lambda: r"C:\bin\ffmpeg.exe")
+    calls: list[dict[str, Any]] = []
+
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+            calls.append(dict(opts))
+
+        def __enter__(self) -> FakeYDL:
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            yt_args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
+            if "js" in (yt_args.get("player_skip") or []):
+                if "only360" in url:
+                    return {
+                        "title": "Truncated YT",
+                        "formats": [
+                            {"format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360},
+                        ],
+                    }
+                return {
+                    "title": "Capped 1080 YT",
+                    "formats": [
+                        {"format_id": "137", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                        {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus"},
+                    ],
+                }
+            return {
+                "title": "Full 4K YT",
+                "formats": [
+                    {"format_id": "313", "ext": "webm", "vcodec": "vp9", "acodec": "none", "height": 2160},
+                    {"format_id": "271", "ext": "webm", "vcodec": "vp9", "acodec": "none", "height": 1440},
+                    {"format_id": "137", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                    {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus"},
+                ],
+            }
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+
+    # Progressive-only 360p fast result triggers full extract
+    calls.clear()
+    res1 = probe_media("https://www.youtube.com/watch?v=only360")
+    assert len(calls) == 2
+    assert [f["height"] for f in res1["formats"] if f["mode"] == "video"] == [2160, 1440, 1080]
+
+    # Fast result capped at 1080p when browser video is 2160p triggers full extract
+    calls.clear()
+    res2 = probe_media("https://www.youtube.com/watch?v=cap1080", min_height=2160)
+    assert len(calls) == 2
+    assert [f["height"] for f in res2["formats"] if f["mode"] == "video"] == [2160, 1440, 1080]
+
+    # bypass_cache skips fast path directly for Retry/Refresh
+    calls.clear()
+    res3 = probe_media("https://www.youtube.com/watch?v=cap1080", bypass_cache=True)
+    assert len(calls) == 1
+    assert "player_skip" not in (calls[0].get("extractor_args") or {}).get("youtube", {})
+    assert any(f["height"] == 2160 for f in res3["formats"])
+
+
+def test_extension_multi_manifest_4k_and_mv3_navigation_reset_with_node() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed on PATH")
+
+    bg_path = (EXT_DIR / "background.js").as_posix()
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+
+function createEnv(sharedSession) {{
+  const listeners = {{
+    onBeforeRequest: [],
+    onBeforeSendHeaders: [],
+    onHeadersReceived: [],
+    onMessage: [],
+    onUpdated: [],
+    onRemoved: [],
+  }};
+  const fetchCalls = [];
+  const tabMessages = [];
+
+  const chromeMock = {{
+    runtime: {{
+      lastError: null,
+      getURL: (p) => "chrome-extension://test/" + p,
+      onInstalled: {{ addListener: () => {{}} }},
+      onMessage: {{ addListener: (fn) => listeners.onMessage.push(fn) }},
+    }},
+    storage: {{
+      local: {{
+        get: (defaults, cb) => cb({{ ...defaults, token: "tok123", port: 45678, enabled: true }}),
+        set: (_obj, cb) => cb && cb(),
+      }},
+      session: {{
+        get: (keys, cb) => {{
+          const out = {{}};
+          for (const k of keys) {{
+            if (k in sharedSession) out[k] = sharedSession[k];
+          }}
+          cb(out);
+        }},
+        set: (obj, cb) => {{
+          Object.assign(sharedSession, obj);
+          if (cb) cb();
+        }},
+        remove: (key, cb) => {{
+          delete sharedSession[key];
+          if (cb) cb();
+        }},
+      }},
+    }},
+    downloads: {{
+      onDeterminingFilename: {{ addListener: () => {{}} }},
+      cancel: (_id, cb) => cb && cb(),
+      erase: (_q, cb) => cb && cb(),
+    }},
+    cookies: {{ getAll: (_q, cb) => cb([]) }},
+    action: {{
+      setBadgeBackgroundColor: (_o, cb) => cb && cb(),
+      setBadgeText: (_o, cb) => cb && cb(),
+    }},
+    tabs: {{
+      query: (_q, cb) => cb([]),
+      sendMessage: (tabId, msg, cb) => {{
+        tabMessages.push({{ tabId, msg }});
+        if (cb) cb({{ ok: true }});
+      }},
+      onRemoved: {{ addListener: (fn) => listeners.onRemoved.push(fn) }},
+      onUpdated: {{ addListener: (fn) => listeners.onUpdated.push(fn) }},
+    }},
+    webRequest: {{
+      onBeforeRequest: {{ addListener: (fn) => listeners.onBeforeRequest.push(fn) }},
+      onBeforeSendHeaders: {{ addListener: (fn) => listeners.onBeforeSendHeaders.push(fn) }},
+      onHeadersReceived: {{ addListener: (fn) => listeners.onHeadersReceived.push(fn) }},
+    }},
+  }};
+
+  async function mockFetch(url, opts) {{
+    const body = JSON.parse(opts.body);
+    fetchCalls.push({{ url, body }});
+    if (url.endsWith("/api/media/probe")) {{
+      if (body.url.includes("adp.ep42.m3u8")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            ok: true,
+            title: "adp.ep42",
+            formats: [
+              {{ format_selector: "best[height<=1080]", mode: "video", height: 1080, label: "1080p" }},
+              {{ format_selector: "best[height<=720]", mode: "video", height: 720, label: "720p" }},
+              {{ format_selector: "bestaudio/best", mode: "audio", height: null, label: "Audio Only (MP3)" }},
+            ],
+          }}),
+        }};
+      }}
+      if (body.url.includes("adp.2044502.m3u8")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            ok: true,
+            title: "adp.2044502",
+            formats: [
+              {{ format_selector: "bestvideo[height<=2160]+bestaudio/best[height<=2160]", mode: "video", height: 2160, label: "2160p (4K)" }},
+              {{ format_selector: "bestvideo[height<=1440]+bestaudio/best[height<=1440]", mode: "video", height: 1440, label: "1440p" }},
+              {{ format_selector: "bestvideo[height<=1080]+bestaudio/best[height<=1080]", mode: "video", height: 1080, label: "1080p" }},
+              {{ format_selector: "bestaudio/best", mode: "audio", height: null, label: "Audio Only (MP3)" }},
+            ],
+          }}),
+        }};
+      }}
+      if (body.url.includes("same-dir/hls_avc.m3u8")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            ok: true,
+            title: "hls_avc",
+            formats: [
+              {{ format_selector: "best[height<=1080]", mode: "video", height: 1080, label: "1080p" }},
+              {{ format_selector: "best[height<=720]", mode: "video", height: 720, label: "720p" }},
+              {{ format_selector: "bestaudio/best", mode: "audio", height: null, label: "Audio Only (MP3)" }},
+            ],
+          }}),
+        }};
+      }}
+      if (body.url.includes("same-dir/dash_hevc.mpd")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            ok: true,
+            title: "dash_hevc",
+            formats: [
+              {{ format_selector: "bestvideo[height<=2160]+bestaudio/best[height<=2160]", mode: "video", height: 2160, label: "2160p (4K)" }},
+              {{ format_selector: "bestvideo[height<=1440]+bestaudio/best[height<=1440]", mode: "video", height: 1440, label: "1440p" }},
+              {{ format_selector: "bestaudio/best", mode: "audio", height: null, label: "Audio Only (MP3)" }},
+            ],
+          }}),
+        }};
+      }}
+      if (body.url.includes("generic-site.example/watch/1")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            ok: true,
+            title: "Generic OG Preview",
+            formats: [
+              {{ format_selector: "best[height<=720]", mode: "video", height: 720, label: "720p" }},
+              {{ format_selector: "bestaudio/best", mode: "audio", height: null, label: "Audio Only (MP3)" }},
+            ],
+          }}),
+        }};
+      }}
+      return {{
+        ok: false,
+        status: 502,
+        json: async () => ({{ ok: false, error: "ERROR: Unsupported URL: " + body.url }}),
+      }};
+    }}
+    throw new Error("Unexpected fetch: " + url);
+  }}
+
+  const sandbox = {{
+    chrome: chromeMock,
+    fetch: mockFetch,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    navigator: {{ userAgent: "Mozilla/5.0 TestChrome" }},
+    console,
+  }};
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync({json.dumps(bg_path)}, "utf8"), sandbox);
+  return {{ listeners, fetchCalls, tabMessages }};
+}}
+
+(async () => {{
+  const sharedSession = {{}};
+
+  // --- Scenario 1: MV3 Service Worker sleep between Ep 42 (1080p) and Ep 43 (2160p) ---
+  const ep42Page = "https://aryplus.tv/video/v2/3/ep42/series1";
+  const ep43Page = "https://aryplus.tv/video/v2/3/ep43/series1";
+  const ep42Manifest = "https://vod.aryplus.tv/dir42/adp.ep42.m3u8";
+  const ep43Manifest = "https://vod.aryplus.tv/dir43/adp.2044502.m3u8";
+
+  let env = createEnv(sharedSession);
+  env.listeners.onUpdated.forEach((fn) => fn(5, {{ url: ep42Page }}));
+  env.listeners.onBeforeRequest.forEach((fn) => fn({{ tabId: 5, method: "GET", url: ep42Manifest, initiator: "https://aryplus.tv" }}));
+
+  // Simulate MV3 service worker restart (new JS context, same chrome.storage.session!)
+  env = createEnv(sharedSession);
+  env.listeners.onUpdated.forEach((fn) => fn(5, {{ url: ep43Page }}));
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Now Ep 43 manifest loads
+  env.listeners.onBeforeRequest.forEach((fn) => fn({{ tabId: 5, method: "GET", url: ep43Manifest, initiator: "https://aryplus.tv" }}));
+  if (!env.tabMessages.some((m) => m.tabId === 5 && m.msg.type === "STREAMS_UPDATED")) {{
+    throw new Error("Expected STREAMS_UPDATED notification on new manifest");
+  }}
+
+  const sendMsg = (targetEnv, msg, tabId, tabUrl) =>
+    new Promise((resolve) => {{
+      targetEnv.listeners.onMessage[0](msg, {{ tab: {{ id: tabId, url: tabUrl }} }}, resolve);
+    }});
+
+  const ep43Resp = await sendMsg(env, {{
+    type: "PROBE_MEDIA",
+    url: ep43Page,
+    title: "Dar-E-Nijaat - Episode 43",
+    candidates: [],
+    videoWidth: 3840,
+    videoHeight: 2160,
+    videoDuration: 2703,
+  }}, 5, ep43Page);
+
+  if (!ep43Resp.ok || ep43Resp.media_url !== ep43Manifest) {{
+    throw new Error("Expected ep43Manifest, got: " + JSON.stringify(ep43Resp));
+  }}
+  const ep43Heights = ep43Resp.formats.filter((f) => f.mode === "video").map((f) => f.height);
+  if (JSON.stringify(ep43Heights) !== JSON.stringify([2160, 1440, 1080])) {{
+    throw new Error("Expected [2160, 1440, 1080], got: " + JSON.stringify(ep43Heights));
+  }}
+
+  // --- Scenario 2: Same-directory complementary manifests (HLS 1080p + DASH 2160p/1440p) ---
+  const hlsAvc = "https://cdn.example.com/same-dir/hls_avc.m3u8";
+  const dashHevc = "https://cdn.example.com/same-dir/dash_hevc.mpd";
+  const multiPage = "https://ott.example.com/watch/movie";
+  env.listeners.onBeforeRequest.forEach((fn) => fn({{ tabId: 12, method: "GET", url: hlsAvc, initiator: "https://ott.example.com" }}));
+  env.listeners.onBeforeRequest.forEach((fn) => fn({{ tabId: 12, method: "GET", url: dashHevc, initiator: "https://ott.example.com" }}));
+
+  const multiResp = await sendMsg(env, {{
+    type: "PROBE_MEDIA",
+    url: multiPage,
+    title: "4K Movie",
+    candidates: [],
+    videoWidth: 3840,
+    videoHeight: 2160,
+  }}, 12, multiPage);
+
+  const multiHeights = multiResp.formats.filter((f) => f.mode === "video").map((f) => f.height);
+  if (JSON.stringify(multiHeights) !== JSON.stringify([2160, 1440, 1080, 720])) {{
+    throw new Error("Expected merged [2160, 1440, 1080, 720], got: " + JSON.stringify(multiHeights));
+  }}
+  const fmt1080 = multiResp.formats.find((f) => f.height === 1080);
+  if (!fmt1080 || fmt1080.media_url !== hlsAvc) {{
+    throw new Error("Expected merged 1080p format to carry hlsAvc media_url: " + JSON.stringify(fmt1080));
+  }}
+
+  // --- Scenario 3: Generic page returns 720p og:video while sniffed 4K HLS manifest exists ---
+  const genPage = "https://generic-site.example/watch/1";
+  env.listeners.onBeforeRequest.forEach((fn) => fn({{ tabId: 15, method: "GET", url: ep43Manifest, initiator: "https://generic-site.example" }}));
+  const genResp = await sendMsg(env, {{
+    type: "PROBE_MEDIA",
+    url: genPage,
+    title: "Generic 4K Video",
+    candidates: [],
+    videoWidth: 3840,
+    videoHeight: 2160,
+  }}, 15, genPage);
+  if (!genResp.ok || genResp.media_url !== ep43Manifest) {{
+    throw new Error("Expected sniffed 4K manifest to override 720p og:video, got: " + JSON.stringify(genResp));
+  }}
+
+  console.log("ALL_MULTI_MANIFEST_ASSERTIONS_PASSED");
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+    proc = subprocess.run(
+        [node, "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ALL_MULTI_MANIFEST_ASSERTIONS_PASSED" in proc.stdout

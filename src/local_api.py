@@ -33,6 +33,7 @@ class BridgeMediaProbeRequest:
     headers: dict[str, str] | None = None
     timeout: float = 15.0
     bypass_cache: bool = False
+    min_height: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +51,15 @@ async def _run_probe_in_thread(
     url: str,
     headers: dict[str, str] | None,
     timeout: float,
+    bypass_cache: bool = False,
+    min_height: int | None = None,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(probe_media, url, headers=headers, timeout=timeout)
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout}
+    if bypass_cache:
+        kwargs["bypass_cache"] = True
+    if min_height is not None and min_height > 0:
+        kwargs["min_height"] = min_height
+    return await asyncio.to_thread(probe_media, url, **kwargs)
 
 
 class _ThreadingLocalHTTPServer(ThreadingHTTPServer):
@@ -284,11 +292,22 @@ class LocalApiServer:
                 raw_bypass = data.get("bypass_cache", False)
                 bypass_cache = bool(raw_bypass) if isinstance(raw_bypass, bool) else False
 
+                raw_min_height = data.get("min_height")
+                min_height: int | None = None
+                if (
+                    raw_min_height is not None
+                    and not isinstance(raw_min_height, bool)
+                    and isinstance(raw_min_height, (int, float))
+                    and raw_min_height > 0
+                ):
+                    min_height = int(raw_min_height)
+
                 return BridgeMediaProbeRequest(
                     url=url,
                     headers=headers,
                     timeout=timeout,
                     bypass_cache=bypass_cache,
+                    min_height=min_height,
                 )
 
             @classmethod
@@ -372,7 +391,13 @@ class LocalApiServer:
                         result = bridge._on_media_probe(req)
                     else:
                         result = asyncio.run(
-                            _run_probe_in_thread(req.url, req.headers, req.timeout)
+                            _run_probe_in_thread(
+                                req.url,
+                                req.headers,
+                                req.timeout,
+                                bypass_cache=req.bypass_cache,
+                                min_height=req.min_height,
+                            )
                         )
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})

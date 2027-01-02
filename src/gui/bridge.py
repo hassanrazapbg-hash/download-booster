@@ -166,6 +166,7 @@ class AsyncDownloadBridge(QObject):
             headers=req.headers,
             timeout=req.timeout,
             bypass_cache=req.bypass_cache,
+            min_height=req.min_height,
         )
         return fut.result(timeout=max(35.0, float(req.timeout) + 15.0))
 
@@ -583,21 +584,18 @@ class AsyncDownloadBridge(QObject):
         headers: dict[str, str] | None = None,
         timeout: float = 15.0,
         bypass_cache: bool = False,
+        min_height: int | None = None,
     ) -> Future[dict[str, Any]]:
         async def _op() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout}
             if bypass_cache:
-                return await asyncio.to_thread(
-                    media_engine.probe_media,
-                    url.strip(),
-                    headers=headers,
-                    timeout=timeout,
-                    bypass_cache=True,
-                )
+                kwargs["bypass_cache"] = True
+            if min_height is not None and min_height > 0:
+                kwargs["min_height"] = int(min_height)
             return await asyncio.to_thread(
                 media_engine.probe_media,
                 url.strip(),
-                headers=headers,
-                timeout=timeout,
+                **kwargs,
             )
 
         return self._submit(_op())
